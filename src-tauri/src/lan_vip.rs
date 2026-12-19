@@ -645,7 +645,11 @@ pub async fn get_vip_room_status(
         .build()
         .map_err(|e| e.to_string())?;
 
-    let path = format!("/api/room/status/{}", room_code.trim());
+    let room_code_clean = room_code.trim();
+    if room_code_clean.is_empty() || room_code_clean.len() > 32 || !room_code_clean.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Err("Invalid room code".into());
+    }
+    let path = format!("/api/room/status/{}", room_code_clean);
     let resp = execute_vip_request(&client, &candidates, reqwest::Method::GET, &path, None, None, true).await?;
     let status: VipRoomStatus = resp.json().await.map_err(|e| e.to_string())?;
     Ok(status)
@@ -668,7 +672,11 @@ pub async fn leave_vip_room(
     // must never authorise closing a room.
     let token = require_account_token(account_token)?;
     let headers = account_header(Some(token.as_str()));
-    let path = format!("/api/room/{}", room_code.trim());
+    let room_code_clean = room_code.trim();
+    if room_code_clean.is_empty() || room_code_clean.len() > 32 || !room_code_clean.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Err("Invalid room code".into());
+    }
+    let path = format!("/api/room/{}", room_code_clean);
     let _ = execute_vip_request(
         &client,
         &candidates,

@@ -309,7 +309,11 @@ pub async fn start_dedicated_server(config: LanHostConfig) -> Result<LanServerSt
     let map_to_use = if is_cursed_arena && (config.map_name.trim().is_empty() || config.map_name == "dl_streets") {
         "dl_midtown".to_string()
     } else {
-        config.map_name.clone()
+        let m = config.map_name.trim();
+        if m.is_empty() || m.len() > 64 || !m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err("Invalid map_name: only letters, numbers, and underscores allowed".into());
+        }
+        m.to_string()
     };
 
     args.extend(vec![
@@ -1003,11 +1007,13 @@ pub fn restore_gameinfo_vanilla(deadlock_dir: &Path) -> Result<(), String> {
 
     // Comment toggle: Prefix path lines inside block with // #DLP_OFF# so Source 2 treats them as comments
     if let Ok(content) = std::fs::read_to_string(&gameinfo_path) {
-        if content.contains(SEARCHPATH_BLOCK_START) && content.contains(SEARCHPATH_BLOCK_END) {
-            if let (Some(start_idx), Some(end_idx)) = (content.find(SEARCHPATH_BLOCK_START), content.find(SEARCHPATH_BLOCK_END)) {
+        if let Some(start_idx) = content.find(SEARCHPATH_BLOCK_START) {
+            let after_start = start_idx + SEARCHPATH_BLOCK_START.len();
+            if let Some(rel_end) = content[after_start..].find(SEARCHPATH_BLOCK_END) {
+                let end_exclusive = after_start + rel_end + SEARCHPATH_BLOCK_END.len();
                 let prefix = &content[..start_idx];
-                let block_raw = &content[start_idx..end_idx + SEARCHPATH_BLOCK_END.len()];
-                let suffix = &content[end_idx + SEARCHPATH_BLOCK_END.len()..];
+                let block_raw = &content[start_idx..end_exclusive];
+                let suffix = &content[end_exclusive..];
 
                 let mut commented_lines = Vec::new();
                 for line in block_raw.lines() {

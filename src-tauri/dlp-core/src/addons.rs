@@ -98,10 +98,17 @@ pub fn install_addons(src: &Path, dst: &Path, only: &str, exclude: &str) -> std:
         let is_selected = (only_list.is_empty() || only_list.iter().any(|o| high_slot_name(o) == fname || o == &fname))
             && !excl_list.iter().any(|e| high_slot_name(e) == fname || e == &fname);
         if !is_selected {
-            let p = dst.join(&fname);
-            if p.is_file() {
-                let _ = std::fs::remove_file(&p);
-                rep.removed.push(fname.clone());
+            let safe_name = fname.trim();
+            let mut comps = Path::new(safe_name).components();
+            let is_single_normal = matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None));
+            if is_single_normal && safe_name.ends_with(".vpk") && !safe_name.contains(':') {
+                let p = dst.join(safe_name);
+                if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                    if !meta.file_type().is_symlink() && meta.is_file() {
+                        let _ = std::fs::remove_file(&p);
+                        rep.removed.push(fname.clone());
+                    }
+                }
             }
             remaining_owned.retain(|n| n != &fname);
         }

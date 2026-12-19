@@ -11,6 +11,51 @@ mod mod_cache;
 mod native_cursor;
 pub mod storage;
 
+/// Append a startup breadcrumb to `app.log` as a `[BOOT]` entry.
+///
+/// Resolves the data dir on every call so this can also run from the `setup`
+/// hook and the run-event callback without borrowing state into `'static`
+/// closures. A crash before the window exists leaves the last breadcrumb as
+/// the only evidence of how far startup reached.
+fn boot_log(step: &str) {
+    dlp_core::logger::log(&dlp_core::settings::data_dir(), "BOOT", step);
+    #[cfg(debug_assertions)]
+    println!("[boot] {step}");
+}
+
+/// Windows message box for a fatal pre-window failure.
+///
+/// Release builds are `windows_subsystem = "windows"` with `panic = "abort"`,
+/// so a failed `build()` normally means no window, no console output and a
+/// process that vanishes. Surface the error and where the log lives instead.
+#[cfg(windows)]
+fn show_startup_error(error: &str, log_path: &std::path::Path) {
+    let msg = format!(
+        "DLPHub could not start.\n\n{error}\n\n\
+A diagnostic log was written to:\n{}\n\n\
+Please send that file to support so this crash can be investigated.\n\n\
+If no log file exists there, check %TEMP%\\DLPHub\\logs or the logs folder next to the DLPHub executable.",
+        log_path.display()
+    );
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let text = wide(&msg);
+    let caption = wide("DLPHub — Startup Error");
+
+    unsafe {
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, kind: u32) -> i32;
+        }
+        // MB_ICONERROR | MB_SETFOREGROUND | MB_OK
+        MessageBoxW(0, text.as_ptr(), caption.as_ptr(), 0x10 | 0x1_0000);
+    }
+}
+
+#[cfg(not(windows))]
+fn show_startup_error(error: &str, log_path: &std::path::Path) {
+    eprintln!("DLPHub could not start: {error}\nLog: {}", log_path.display());
+}
+
 /// Global safe shutdown handler: stops server, terminates VPN tunnels, and wipes all custom mods
 pub fn perform_safe_shutdown_cleanup() {
     static CLEANED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -56,15 +101,33 @@ mod webview_check;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Diagnostics come first: a release build has no console and aborts on
+    // panic, so anything failing before this point would vanish without trace.
+    let data_dir = dlp_core::settings::data_dir();
+    dlp_core::logger::install_panic_hook(data_dir.clone());
+    boot_log(&format!("run() start — DLPHub v{}", env!("CARGO_PKG_VERSION")));
+    boot_log(&format!(
+        "logging to {}",
+        dlp_core::logger::active_log_path(&data_dir).display()
+    ));
+
     // First-run guidance: if the WebView2 Evergreen Runtime is missing the
     // window would fail silently — show the guided download dialog instead.
     #[cfg(windows)]
     {
         register_console_ctrl_handler();
-        webview_check::ensure_embedded_dlls();
+        boot_log("console control handler installed");
 
-        if webview_check::runtime_version().is_none() {
-            webview_check::guide_download_and_exit();
+        webview_check::ensure_embedded_dlls();
+        boot_log("embedded helper DLLs ensured (WebView2Loader.dll, wintun.dll)");
+
+        match webview_check::runtime_version() {
+            Some(version) => boot_log(&format!("WebView2 runtime detected: {version}")),
+            None => {
+                boot_log("WebView2 runtime NOT detected — showing download guidance");
+                webview_check::guide_download_and_exit();
+                boot_log("WebView2 guidance dismissed — continuing without a verified runtime");
+            }
         }
 
         // Optimize WebView2 RAM footprint without disabling any feature:
@@ -82,8 +145,13 @@ pub fn run() {
                  --disable-features=TranslateUI,InterestFeedContentSuggestions,CalculateNativeWinOcclusion \
                  --disable-hang-monitor",
             );
+            boot_log("WebView2 browser arguments applied");
+        } else {
+            boot_log("existing WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS preserved");
         }
     }
+
+    boot_log("building tauri application");
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -96,15 +164,22 @@ pub fn run() {
         // Flame cursors on the native resize border (WM_SETCURSOR subclass).
         .setup(|app| {
             use tauri::Manager;
+            boot_log("setup hook entered");
             if let Some(win) = app.get_webview_window("main") {
                 native_cursor::install(&win);
+                boot_log("native resize cursors installed");
+            } else {
+                boot_log("main webview window missing at setup — cursors skipped");
             }
             let data_dir = dlp_core::settings::data_dir();
             dlp_core::backup::purge_legacy_addon_backups(&data_dir);
+            boot_log("legacy addon backups purged");
 
             // Startup Auto-Recovery: if a previous run crashed or was force-closed
             // while custom mods were deployed, cleanly restore vanilla gameinfo & files.
             crate::storage::clean_all_mods_and_restore_vanilla();
+            boot_log("startup crash-recovery cleanup finished");
+            boot_log("setup hook completed");
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -187,16 +262,31 @@ pub fn run() {
         ])
         ;
 
-    let app = builder
-        .build(tauri::generate_context!())
-        .expect("error while building tauri application");
+    let app = match builder.build(tauri::generate_context!()) {
+        Ok(app) => {
+            boot_log("tauri application built — entering event loop");
+            app
+        }
+        Err(err) => {
+            let message = format!("{err}");
+            dlp_core::logger::log(
+                &data_dir,
+                "ERROR",
+                &format!("tauri builder failed before the window existed: {message}"),
+            );
+            show_startup_error(&message, &dlp_core::logger::active_log_path(&data_dir));
+            std::process::exit(1);
+        }
+    };
 
     app.run(|_app_handle, event| {
         match event {
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+                boot_log("application exiting — safe shutdown cleanup");
                 perform_safe_shutdown_cleanup();
             }
             _ => {}
         }
     });
+    boot_log("run() returned — process exiting");
 }

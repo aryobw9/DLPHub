@@ -318,11 +318,13 @@ pub fn start_lan_engine(
                     match socket_recv.recv_from(&mut buf) {
                         Ok((n, from_addr)) => {
                             if from_addr == server_addr && n >= 9 {
-                                if &buf[0..4] == MAGIC_BYTES && buf[8] == TYPE_PACKET {
+                                if &buf[0..4] == MAGIC_BYTES && &buf[4..8] == &token_bytes && buf[8] == TYPE_PACKET {
                                     let ip_payload = &buf[9..n];
-                                    if let Ok(mut pkt) = session_send.allocate_send_packet(ip_payload.len() as u16) {
-                                        pkt.bytes_mut().copy_from_slice(ip_payload);
-                                        session_send.send_packet(pkt);
+                                    if ip_payload.len() >= 20 && (ip_payload[0] >> 4) == 4 {
+                                        if let Ok(mut pkt) = session_send.allocate_send_packet(ip_payload.len() as u16) {
+                                            pkt.bytes_mut().copy_from_slice(ip_payload);
+                                            session_send.send_packet(pkt);
+                                        }
                                     }
                                 }
                             }

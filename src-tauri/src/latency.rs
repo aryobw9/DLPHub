@@ -983,16 +983,49 @@ pub fn block_cluster_relay(cluster_id: &str, ips: &[String]) -> Result<(), Strin
             return Err(format!("Invalid IP address format: '{ip}'"));
         }
     }
+    if !is_elevated() {
+        return Err("Administrator privileges required to modify firewall rules".into());
+    }
     let ips_csv = ips.join(",");
     let exe = resolve_deadlock_exe();
-    let add_cmd = format_firewall_add_cmd(cluster_id, &ips_csv, exe.as_deref());
-    let script = format!(
-        "netsh advfirewall firewall delete rule name=\"DLPHub_Block_{id}\" ; \
-         {add_cmd}",
-        id = cluster_id,
-        add_cmd = add_cmd
-    );
-    run_powershell_admin(&script)?;
+    let rule_name = format!("name=DLPHub_Block_{cluster_id}");
+    let sys_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let netsh = std::path::PathBuf::from(sys_root).join("System32").join("netsh.exe");
+
+    // Delete any existing rule first (ignore failure if rule does not exist)
+    #[cfg(windows)]
+    {
+        let mut del = Command::new(&netsh);
+        del.args(["advfirewall", "firewall", "delete", "rule", &rule_name])
+            .creation_flags(0x08000000);
+        let _ = del.output();
+
+        let mut add = Command::new(&netsh);
+        add.args([
+            "advfirewall", "firewall", "add", "rule",
+            &rule_name,
+            "dir=out",
+            "action=block",
+        ]);
+        if let Some(ref exe_path) = exe {
+            // Only attach program= if exe_path is an existing local non-UNC deadlock.exe
+            if !exe_path.starts_with("\\\\") && !exe_path.starts_with("//") {
+                add.arg(format!("program={exe_path}"));
+            }
+        }
+        add.args([
+            &format!("remoteip={ips_csv}"),
+            "protocol=ANY",
+            "enable=yes",
+        ])
+        .creation_flags(0x08000000);
+        let out = add.output().map_err(|e| format!("failed to exec netsh: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            return Err(format!("netsh failed: {} {}", stdout.trim(), stderr.trim()));
+        }
+    }
     Ok(())
 }
 

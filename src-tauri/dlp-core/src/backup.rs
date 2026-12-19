@@ -246,10 +246,22 @@ pub fn do_backup_internal(citadel: &Path, data_dir: &Path, is_main: bool) -> Res
 
 /// Restore a named backup folder into citadel. `.dlp.bak` snapshots untouched.
 pub fn restore(citadel: &Path, data_dir: &Path, name: &str) -> Result<RestoreReport, String> {
-    if name.contains('/') || name.contains('\\') || name.contains("..") {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || !trimmed.starts_with("backup_")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains(':')
+    {
         return Err("invalid backup name".into());
     }
-    let bdir = backups_root(data_dir).join(name);
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => return Err("invalid backup name".into()),
+    }
+    let bdir = backups_root(data_dir).join(trimmed);
     if !bdir.is_dir() {
         return Err(format!("backup not found: {name}"));
     }

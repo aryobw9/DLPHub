@@ -493,6 +493,15 @@ pub async fn ensure_client_bootstrap_available(_app_handle: Option<&tauri::AppHa
 /// Ensures client addon VPK (e.g. Ability Brawl pak45_dir.vpk) is available in DLPHubStorage/client_assets/addons/{mode}/
 pub async fn ensure_client_addon_available(mode: &str, _app_handle: Option<&tauri::AppHandle>) -> Result<PathBuf, String> {
     let clean_mode = mode.trim().to_lowercase();
+    // Validate allowlist BEFORE any path construction, mkdir, or is_file check.
+    let expected_hash = if clean_mode == "ability_brawl" {
+        OFFICIAL_CLIENT_ABILITY_BRAWL.sha256
+    } else if clean_mode == "cursed_arena" || clean_mode == "cursedarena" {
+        OFFICIAL_CLIENT_CURSED_ARENA.sha256
+    } else {
+        return Err(format!("Unknown or unauthorized addon requested: '{clean_mode}'"));
+    };
+
     let target_vpk = get_client_addon_file(&clean_mode);
     let addon_dir = target_vpk.parent().unwrap();
     let _ = std::fs::create_dir_all(addon_dir);
@@ -511,20 +520,14 @@ pub async fn ensure_client_addon_available(mode: &str, _app_handle: Option<&taur
 
     for c in candidates {
         if c.is_file() && (clean_mode == "cursed_arena" || clean_mode == "cursedarena") {
-            let _ = std::fs::copy(&c, &target_vpk);
-            if target_vpk.is_file() {
-                return Ok(target_vpk);
+            if crate::mod_cache::verify_file_sha256(&c, expected_hash) {
+                let _ = std::fs::copy(&c, &target_vpk);
+                if target_vpk.is_file() {
+                    return Ok(target_vpk);
+                }
             }
         }
     }
-
-    let expected_hash = if clean_mode == "ability_brawl" {
-        OFFICIAL_CLIENT_ABILITY_BRAWL.sha256
-    } else if clean_mode == "cursed_arena" || clean_mode == "cursedarena" {
-        OFFICIAL_CLIENT_CURSED_ARENA.sha256
-    } else {
-        return Err(format!("Unknown or unauthorized addon requested: '{clean_mode}'"));
-    };
 
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -761,12 +764,34 @@ impl DeadworksManifest {
 
     pub fn revert_all(&mut self, deadlock_dir: &Path) -> Result<(), String> {
         let mut errs = Vec::new();
+        let root_canon = deadlock_dir.canonicalize().ok();
         for rel in &self.deployed_files {
-            let full = deadlock_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-            if full.is_file() {
-                if let Err(e) = safe_remove_file_with_retry(&full) {
-                    errs.push(format!("Failed to remove {:?}: {e}", full));
+            let norm = rel.replace('/', std::path::MAIN_SEPARATOR_STR);
+            let rel_path = Path::new(&norm);
+            let all_normal = !norm.is_empty()
+                && rel_path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+            if !all_normal {
+                errs.push(format!("Refused unsafe manifest path: {rel}"));
+                continue;
+            }
+            let full = deadlock_dir.join(rel_path);
+            let meta = match std::fs::symlink_metadata(&full) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            if let Some(ref root) = root_canon {
+                if let Ok(canon) = full.canonicalize() {
+                    if !canon.starts_with(root) {
+                        errs.push(format!("Refused escaping manifest path: {rel}"));
+                        continue;
+                    }
                 }
+            }
+            if let Err(e) = safe_remove_file_with_retry(&full) {
+                errs.push(format!("Failed to remove {:?}: {e}", full));
             }
         }
         self.deployed_files.clear();

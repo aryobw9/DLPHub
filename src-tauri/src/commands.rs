@@ -194,23 +194,35 @@ pub fn list_backups() -> Vec<BackupInfo> {
 pub fn delete_backup_cmd(name: String) -> Result<(), String> {
     let trimmed = name.trim();
     if trimmed.is_empty()
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
+        || !trimmed.starts_with("backup_")
+        || trimmed.len() > 128
+        || !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     {
         return Err("invalid backup name".into());
+    }
+    let mut comps = std::path::Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => return Err("invalid backup name".into()),
     }
     let data_dir = settings::data_dir();
     if backup::is_main_backup(&data_dir, trimmed) {
         return Err("Cannot delete the initial original game backup".into());
     }
-    let bdir = backup::backups_root(&data_dir).join(trimmed);
-    if !bdir.is_dir() {
-        return Err(format!("backup not found: {trimmed}"));
+    let root = backup::backups_root(&data_dir)
+        .canonicalize()
+        .map_err(|e| format!("backup root error: {e}"))?;
+    let bdir = root.join(trimmed);
+    let meta = std::fs::symlink_metadata(&bdir)
+        .map_err(|_| format!("backup not found: {trimmed}"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("invalid backup directory".into());
     }
-    backup::rm_ro(&bdir);
+    let canon = bdir.canonicalize().map_err(|e| e.to_string())?;
+    if !canon.starts_with(&root) || canon == root {
+        return Err("backup path escapes backups directory".into());
+    }
+    backup::rm_ro(&canon);
     Ok(())
 }
 
@@ -387,7 +399,7 @@ pub fn get_diagnostics() -> String {
     diag.push_str(&format!("OS: {}\n", std::env::consts::OS));
     diag.push_str(&format!("Arch: {}\n", std::env::consts::ARCH));
     diag.push_str(&format!("Data Dir: {:?}\n", data_dir));
-    diag.push_str(&format!("Log Path: {:?}\n", dlp_core::logger::log_path(&data_dir)));
+    diag.push_str(&format!("Log Path: {:?}\n", dlp_core::logger::active_log_path(&data_dir)));
 
     let s = settings::load();
     diag.push_str(&format!("Settings: lang={}, last_path={:?}, fov={}, aspect_ratio={}, aspect_ratio_enabled={}, reduced_motion={}, fps_max={:?}, better_breakables={}, higher_brightness={}, reduce_clutter={}, stop_cloth_anim={}, ragdoll_fade={}\n",
@@ -512,8 +524,25 @@ pub async fn check_for_updates(app: tauri::AppHandle) -> Result<UpdateCheckDto, 
 #[tauri::command]
 pub fn open_download_url(url: String) -> Result<(), String> {
     let trimmed = url.trim();
-    if !trimmed.starts_with("https://") {
+    let Some(rest) = trimmed.strip_prefix("https://") else {
         return Err("Only https:// URLs are allowed".into());
+    };
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Invalid characters in URL".into());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err("URL userinfo is not allowed".into());
+    }
+    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    let allowed_hosts = [
+        "github.com",
+        "objects.githubusercontent.com",
+        "deadlockpersian.com",
+        "deadlockpersian.ir",
+    ];
+    if !allowed_hosts.contains(&host.as_str()) {
+        return Err(format!("Blocked untrusted download host: {host}"));
     }
     open::that(trimmed).map_err(|e| e.to_string())
 }
@@ -521,7 +550,13 @@ pub fn open_download_url(url: String) -> Result<(), String> {
 #[tauri::command]
 pub fn open_logs_folder() -> Result<(), String> {
     let data_dir = settings::data_dir();
-    let logs_dir = data_dir.join("logs");
+    // Open wherever the logger actually writes: an unwritable AppData makes it
+    // fall back to %TEMP%\DLPHub\logs or the executable's own folder.
+    let active = dlp_core::logger::active_log_path(&data_dir);
+    let logs_dir = active
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| data_dir.join("logs"));
     let _ = std::fs::create_dir_all(&logs_dir);
     open::that(&logs_dir).map_err(|e| e.to_string())
 }
@@ -580,12 +615,29 @@ pub async fn enable_firewall_cmd() -> Result<(), String> {
 pub fn restart_as_admin() -> Result<(), String> {
     #[cfg(windows)]
     {
+        use std::os::windows::ffi::OsStrExt;
         if let Ok(exe) = std::env::current_exe() {
-            let path_str = exe.to_string_lossy().replace('\'', "''");
-            let _ = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-Command", &format!("Start-Process -FilePath '{}' -Verb RunAs", path_str)])
-                .spawn();
-            std::process::exit(0);
+            #[link(name = "shell32")]
+            extern "system" {
+                fn ShellExecuteW(
+                    hwnd: isize,
+                    lp_operation: *const u16,
+                    lp_file: *const u16,
+                    lp_parameters: *const u16,
+                    lp_directory: *const u16,
+                    n_show_cmd: i32,
+                ) -> isize;
+            }
+            let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+            let file: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let rc = unsafe {
+                ShellExecuteW(0, verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1)
+            };
+            if rc > 32 {
+                crate::perform_safe_shutdown_cleanup();
+                std::process::exit(0);
+            }
+            return Err("UAC elevation was cancelled or failed".into());
         }
     }
     Ok(())

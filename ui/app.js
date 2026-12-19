@@ -4200,13 +4200,13 @@ function renderVipDevices() {
     host.innerHTML = `<span class="vip-device-empty">${state.lang === 'fa' ? 'دستگاهی ثبت نشده است.' : 'No devices bound yet.'}</span>`;
     return;
   }
-  const cap = lanState.vipDeviceCap || lanState.vipDevices.length;
+  const cap = Number(lanState.vipDeviceCap || lanState.vipDevices.length) || 0;
   const rows = lanState.vipDevices.map((d) => {
-    const short = (d.hwid || '').replace(/^HWID-/, '').slice(0, 10);
+    const short = escapeHtml((d.hwid || '').replace(/^HWID-/, '').slice(0, 10));
     const current = d.is_current ? ` <span class="vip-device-current">${state.lang === 'fa' ? '(این دستگاه)' : '(this PC)'}</span>` : '';
     return `<div class="vip-device-row"><code dir="ltr">${short}</code>${current}</div>`;
   }).join('');
-  host.innerHTML = `<div class="vip-device-head">${state.lang === 'fa' ? 'دستگاه‌ها' : 'Devices'}: ${lanState.vipDevices.length}/${cap}</div>${rows}`;
+  host.innerHTML = `<div class="vip-device-head">${state.lang === 'fa' ? 'دستگاه‌ها' : 'Devices'}: ${Number(lanState.vipDevices.length)}/${cap}</div>${rows}`;
 }
 
 async function unbindVipDeviceAction(hwid) {
@@ -5857,7 +5857,7 @@ async function refreshVipLobbiesList() {
   } catch (err) {
     container.innerHTML = `
       <div style="font-size:11px;color:#f87171;padding:8px;text-align:center;">
-        ${state.lang === 'fa' ? 'خطا در ارتباط با سرور: ' : 'Failed to reach server: '} ${err}
+        ${state.lang === 'fa' ? 'خطا در ارتباط با سرور: ' : 'Failed to reach server: '} ${escapeHtml(String(err))}
       </div>
     `;
   }
@@ -7380,12 +7380,8 @@ function saveInlineNicknameEdit() {
     return;
   }
 
-  // Nicknames have to be unique (check against known players)
-  const existingNames = [
-    'WilliamNone', 'Milad3', 'ShadowRider', 'beevojdan', 
-    'sukunapoori', 'orange', 'Xyr0', 'GhostKillah', 
-    'CyberViper', 'IronWall', 'StormEye'
-  ].map(s => s.toLowerCase());
+  // Check nickname uniqueness against known friends (server enforces authoritative identity via ts_uid)
+  const existingNames = [];
 
   if (friendsData && Array.isArray(friendsData)) {
     friendsData.forEach(f => {
@@ -7783,9 +7779,10 @@ async function sendPokeOtpRequest() {
     if (res.ok && data.success) {
       localStorage.setItem('dlp_poke_cooldown_end', String(Date.now() + 60000));
       if (feedback) {
+        const displayTarget = data.masked_target || data.target_nickname || '';
         feedback.textContent = (state.lang === 'fa'
-          ? `کد ورود برای کاربر '${data.target_nickname}' ارسال شد! لطفاً پیام یا پوک خود در تیم‌اسپیک را بررسی کنید.`
-          : `Code sent to '${data.target_nickname}'! Check your TS poke or private chat.`);
+          ? `کد ورود برای کاربر '${displayTarget}' ارسال شد! لطفاً پیام یا پوک خود در تیم‌اسپیک را بررسی کنید.`
+          : `Code sent to '${displayTarget}'! Check your TS poke or private chat.`);
       }
       if (verifyBox) verifyBox.style.display = 'block';
       const otpInp = document.getElementById('auth-poke-otp-val') || document.getElementById('auth-poke-otp-input');
@@ -8402,11 +8399,12 @@ function renderMatchHistory(filter = 'all') {
     const winnerClass = isHkWin ? 'winner-hk' : 'winner-am';
 
     const formatPlayerHeroItem = p => {
-      const pName = p.player || 'Player';
-      const hName = p.hero || 'Hero';
+      const pName = escapeHtml(p.player || 'Player');
+      const hName = escapeHtml(p.hero || 'Hero');
+      const imgUrl = escapeHtml(getHeroImageUrl(p.hero_id, p.hero));
       return `
         <div class="match-player-hero-item" title="${pName} (${hName})">
-          <img src="${getHeroImageUrl(p.hero_id, p.hero)}" class="match-hero-avatar-icon" alt="${hName}" onerror="handleHeroImgError(this, '${hName}')" />
+          <img src="${imgUrl}" class="match-hero-avatar-icon" alt="${hName}" data-hero-fallback="${hName}" />
           <span class="match-player-name">${pName}</span>
         </div>
       `;
@@ -8437,6 +8435,9 @@ function renderMatchHistory(filter = 'all') {
         ${team2Icons}
       </div>
     `;
+    card.querySelectorAll('img[data-hero-fallback]').forEach(img => {
+      img.addEventListener('error', () => handleHeroImgError(img, img.getAttribute('data-hero-fallback') || 'Hero'), { once: true });
+    });
     container.appendChild(card);
   });
 }
@@ -8550,18 +8551,18 @@ function getDefaultSampleScorecard() {
     duration: '34:19',
     winner_team: 'HIDDEN KING',
     players: [
-      { rank: 1, player: 'WilliamNone', hero: 'Sinclair', hero_id: 60, team: 'HIDDEN KING', mmr_delta: '+44 MMR', score: '81.7', grade: 'A', kills: 12, deaths: 1, assists: 11, souls: 46884, damage: 40133, obj_damage: 14200, healing: 850, kp: '79.3%' },
-      { rank: 2, player: 'Milad3', hero: 'Victor', hero_id: 66, team: 'HIDDEN KING', mmr_delta: '+34 MMR', score: '73.7', grade: '+B', kills: 8, deaths: 0, assists: 8, souls: 49766, damage: 31979, obj_damage: 18500, healing: 1200, kp: '69.9%' },
-      { rank: 3, player: 'aryobw9', hero: 'Graves', hero_id: 76, team: 'HIDDEN KING', mmr_delta: '+31 MMR', score: '58.9', grade: '-B', kills: 3, deaths: 4, assists: 14, souls: 38922, damage: 27001, obj_damage: 8900, healing: 450, kp: '58.6%' },
-      { rank: 4, player: 'ShadowRider', hero: 'Infernus', hero_id: 1, team: 'ARCH MOTHER', mmr_delta: '-12 MMR', score: '56.2', grade: 'B', kills: 10, deaths: 5, assists: 6, souls: 41200, damage: 35400, obj_damage: 6200, healing: 300, kp: '61.5%' },
-      { rank: 5, player: 'beevojdan', hero: 'Mo & Krill', hero_id: 18, team: 'ARCH MOTHER', mmr_delta: '-18 MMR', score: '52.4', grade: '-B', kills: 6, deaths: 3, assists: 9, souls: 34100, damage: 22100, obj_damage: 4100, healing: 7800, kp: '57.7%' },
-      { rank: 6, player: 'sukunapoori', hero: 'Seven', hero_id: 2, team: 'HIDDEN KING', mmr_delta: '+22 MMR', score: '49.8', grade: 'C', kills: 5, deaths: 6, assists: 12, souls: 32050, damage: 24800, obj_damage: 9800, healing: 150, kp: '58.6%' },
-      { rank: 7, player: 'orange', hero: 'Paige', hero_id: 67, team: 'HIDDEN KING', mmr_delta: '+19 MMR', score: '47.1', grade: 'C', kills: 2, deaths: 2, assists: 19, souls: 28900, damage: 16500, obj_damage: 3200, healing: 14200, kp: '72.4%' },
-      { rank: 8, player: 'Xyr0', hero: 'Rat King', hero_id: 84, team: 'ARCH MOTHER', mmr_delta: '-24 MMR', score: '44.3', grade: '-C', kills: 7, deaths: 8, assists: 5, souls: 31400, damage: 26300, obj_damage: 5100, healing: 600, kp: '46.2%' },
-      { rank: 9, player: 'GhostKillah', hero: 'Haze', hero_id: 13, team: 'ARCH MOTHER', mmr_delta: '-26 MMR', score: '41.0', grade: 'D', kills: 4, deaths: 9, assists: 4, souls: 27800, damage: 19400, obj_damage: 4800, healing: 0, kp: '30.8%' },
-      { rank: 10, player: 'CyberViper', hero: 'Vyper', hero_id: 50, team: 'HIDDEN KING', mmr_delta: '+15 MMR', score: '38.6', grade: 'D', kills: 1, deaths: 3, assists: 15, souls: 25100, damage: 14200, obj_damage: 2900, healing: 2100, kp: '55.2%' },
-      { rank: 11, player: 'IronWall', hero: 'Abrams', hero_id: 6, team: 'ARCH MOTHER', mmr_delta: '-30 MMR', score: '35.2', grade: '-D', kills: 2, deaths: 8, assists: 7, souls: 24300, damage: 18100, obj_damage: 3400, healing: 950, kp: '34.6%' },
-      { rank: 12, player: 'StormEye', hero: 'Grey Talon', hero_id: 16, team: 'ARCH MOTHER', mmr_delta: '-32 MMR', score: '31.5', grade: 'F', kills: 1, deaths: 10, assists: 3, souls: 21500, damage: 15200, obj_damage: 1800, healing: 0, kp: '15.4%' }
+      { rank: 1, player: 'Player 1', hero: 'Sinclair', hero_id: 60, team: 'HIDDEN KING', mmr_delta: '+44 MMR', score: '81.7', grade: 'A', kills: 12, deaths: 1, assists: 11, souls: 46884, damage: 40133, obj_damage: 14200, healing: 850, kp: '79.3%' },
+      { rank: 2, player: 'Player 2', hero: 'Victor', hero_id: 66, team: 'HIDDEN KING', mmr_delta: '+34 MMR', score: '73.7', grade: '+B', kills: 8, deaths: 0, assists: 8, souls: 49766, damage: 31979, obj_damage: 18500, healing: 1200, kp: '69.9%' },
+      { rank: 3, player: 'Player 3', hero: 'Graves', hero_id: 76, team: 'HIDDEN KING', mmr_delta: '+31 MMR', score: '58.9', grade: '-B', kills: 3, deaths: 4, assists: 14, souls: 38922, damage: 27001, obj_damage: 8900, healing: 450, kp: '58.6%' },
+      { rank: 4, player: 'Player 4', hero: 'Infernus', hero_id: 1, team: 'ARCH MOTHER', mmr_delta: '-12 MMR', score: '56.2', grade: 'B', kills: 10, deaths: 5, assists: 6, souls: 41200, damage: 35400, obj_damage: 6200, healing: 300, kp: '61.5%' },
+      { rank: 5, player: 'Player 5', hero: 'Mo & Krill', hero_id: 18, team: 'ARCH MOTHER', mmr_delta: '-18 MMR', score: '52.4', grade: '-B', kills: 6, deaths: 3, assists: 9, souls: 34100, damage: 22100, obj_damage: 4100, healing: 7800, kp: '57.7%' },
+      { rank: 6, player: 'Player 6', hero: 'Seven', hero_id: 2, team: 'HIDDEN KING', mmr_delta: '+22 MMR', score: '49.8', grade: 'C', kills: 5, deaths: 6, assists: 12, souls: 32050, damage: 24800, obj_damage: 9800, healing: 150, kp: '58.6%' },
+      { rank: 7, player: 'Player 7', hero: 'Paige', hero_id: 67, team: 'HIDDEN KING', mmr_delta: '+19 MMR', score: '47.1', grade: 'C', kills: 2, deaths: 2, assists: 19, souls: 28900, damage: 16500, obj_damage: 3200, healing: 14200, kp: '72.4%' },
+      { rank: 8, player: 'Player 8', hero: 'Rat King', hero_id: 84, team: 'ARCH MOTHER', mmr_delta: '-24 MMR', score: '44.3', grade: '-C', kills: 7, deaths: 8, assists: 5, souls: 31400, damage: 26300, obj_damage: 5100, healing: 600, kp: '46.2%' },
+      { rank: 9, player: 'Player 9', hero: 'Haze', hero_id: 13, team: 'ARCH MOTHER', mmr_delta: '-26 MMR', score: '41.0', grade: 'D', kills: 4, deaths: 9, assists: 4, souls: 27800, damage: 19400, obj_damage: 4800, healing: 0, kp: '30.8%' },
+      { rank: 10, player: 'Player 10', hero: 'Vyper', hero_id: 50, team: 'HIDDEN KING', mmr_delta: '+15 MMR', score: '38.6', grade: 'D', kills: 1, deaths: 3, assists: 15, souls: 25100, damage: 14200, obj_damage: 2900, healing: 2100, kp: '55.2%' },
+      { rank: 11, player: 'Player 11', hero: 'Abrams', hero_id: 6, team: 'ARCH MOTHER', mmr_delta: '-30 MMR', score: '35.2', grade: '-D', kills: 2, deaths: 8, assists: 7, souls: 24300, damage: 18100, obj_damage: 3400, healing: 950, kp: '34.6%' },
+      { rank: 12, player: 'Player 12', hero: 'Grey Talon', hero_id: 16, team: 'ARCH MOTHER', mmr_delta: '-32 MMR', score: '31.5', grade: 'F', kills: 1, deaths: 10, assists: 3, souls: 21500, damage: 15200, obj_damage: 1800, healing: 0, kp: '15.4%' }
     ]
   };
 }
@@ -8650,6 +8651,15 @@ function renderDpiScorecard(sc) {
     const mmrIsPositive = p.mmr_delta && (p.mmr_delta.startsWith('+') || p.mmr_delta.toLowerCase().includes('win') || p.mmr_delta.toLowerCase().includes('victory'));
     const teamClass = isHiddenKing ? 'team-hidden-king' : 'team-arch-mother';
 
+    const safeHero = escapeHtml(p.hero || 'Hero');
+    const safePlayer = escapeHtml(p.player || 'Player');
+    const safeTeam = escapeHtml(p.team || '');
+    const safeMmrDelta = escapeHtml(p.mmr_delta || '');
+    const safeScore = escapeHtml(p.score ?? '');
+    const safeGrade = escapeHtml(p.grade || '');
+    const safeKp = escapeHtml(p.kp || '0.0%');
+    const safeImgUrl = escapeHtml(getHeroImageUrl(p.hero_id, p.hero));
+
     const tr = document.createElement('tr');
     tr.innerHTML = `
       <td class="rank-cell" style="font-weight:800; font-size:13px; font-family:'Rajdhani', monospace; color:#ffffff;">
@@ -8657,26 +8667,26 @@ function renderDpiScorecard(sc) {
       </td>
       <td>
         <div class="player-cell" style="display:flex; align-items:center; gap:8px;">
-          <img src="${getHeroImageUrl(p.hero_id, p.hero)}" class="table-hero-avatar-img" alt="${p.hero}" onerror="handleHeroImgError(this, '${p.hero}')" />
+          <img src="${safeImgUrl}" class="table-hero-avatar-img" alt="${safeHero}" data-hero-fallback="${safeHero}" />
           <div style="text-align:start;">
             <div style="font-weight:700; color:#ffffff; display:flex; align-items:center; gap:4px;">
-              <span>${p.player}</span>
+              <span>${safePlayer}</span>
               ${roleTagHtml}
             </div>
-            <div style="font-size:11px; color:#94a3b8;">${p.hero}</div>
+            <div style="font-size:11px; color:#94a3b8;">${safeHero}</div>
           </div>
         </div>
       </td>
       <td>
         <div style="display:flex; flex-direction:column; align-items:center; gap:2px;">
-          <span class="${teamClass}">${p.team}</span>
-          <span class="dpi-mmr-badge ${mmrIsPositive ? 'green' : 'red'}">${p.mmr_delta || ''}</span>
+          <span class="${teamClass}">${safeTeam}</span>
+          <span class="dpi-mmr-badge ${mmrIsPositive ? 'green' : 'red'}">${safeMmrDelta}</span>
         </div>
       </td>
       <td>
         <span class="dpi-score-badge">
-          <strong>${p.score}</strong>
-          <span class="dpi-grade-box">${p.grade}</span>
+          <strong>${safeScore}</strong>
+          <span class="dpi-grade-box">${safeGrade}</span>
         </span>
       </td>
       <td style="font-family:'Rajdhani', monospace; font-size:13px; font-weight:700; color:#ffffff;">
@@ -8695,9 +8705,13 @@ function renderDpiScorecard(sc) {
         <span class="${healClass}">${heal.toLocaleString()}</span>
       </td>
       <td class="td-stat-col" style="font-family:'Rajdhani', monospace; font-size:13px; font-weight:700; color:#ffffff;">
-        <span class="${kpClass}">${p.kp || '0.0%'}</span>
+        <span class="${kpClass}">${safeKp}</span>
       </td>
     `;
+    const heroImg = tr.querySelector('img[data-hero-fallback]');
+    if (heroImg) {
+      heroImg.addEventListener('error', () => handleHeroImgError(heroImg, heroImg.getAttribute('data-hero-fallback') || 'Hero'), { once: true });
+    }
     tbody.appendChild(tr);
   });
 }
@@ -8840,32 +8854,44 @@ window.switchLanMode = function(mode) {
   }
 };
 
-let appAdminsList = ['aryobw9'];
-const APP_SUPER_ADMINS = ['aryobw9'];
+let appAdminsList = [];
+let serverIsAppAdmin = false;
+let serverIsSuperAdmin = false;
 
 function isAppAdmin() {
-  const myNick = ((state.vipNickname || state.user?.nickname || userProfile?.nickname || '') + '').trim().toLowerCase();
-  if (!myNick) return false;
-  return APP_SUPER_ADMINS.map(s => s.toLowerCase()).includes(myNick) || 
-         appAdminsList.map(a => a.toLowerCase()).includes(myNick);
+  return serverIsSuperAdmin || serverIsAppAdmin;
 }
 window.isAppAdmin = isAppAdmin;
 
 function isSuperAdmin() {
-  const myNick = ((state.vipNickname || state.user?.nickname || userProfile?.nickname || '') + '').trim().toLowerCase();
-  if (!myNick) return false;
-  return APP_SUPER_ADMINS.map(s => s.toLowerCase()).includes(myNick);
+  return serverIsSuperAdmin;
 }
 window.isSuperAdmin = isSuperAdmin;
 
 async function fetchAppAdmins() {
+  const token = (typeof userProfile !== 'undefined' && userProfile?.auth_token) ? userProfile.auth_token : null;
+  if (!token) {
+    appAdminsList = [];
+    serverIsAppAdmin = false;
+    serverIsSuperAdmin = false;
+    return;
+  }
   try {
-    const res = await vpsFetch('/api/app-admins/list');
+    const res = await vpsFetch('/api/app-admins/list', {
+      headers: { 'X-User-Token': token }
+    });
     if (res.ok) {
       const data = await res.json();
-      if (data && Array.isArray(data.admins)) {
-        appAdminsList = data.admins;
+      if (data) {
+        serverIsSuperAdmin = Boolean(data.is_super_admin);
+        serverIsAppAdmin = Boolean(data.is_admin || data.is_super_admin);
+        if (Array.isArray(data.admins)) {
+          appAdminsList = data.admins;
+        }
       }
+    } else {
+      serverIsAppAdmin = false;
+      serverIsSuperAdmin = false;
     }
   } catch (e) {
     // offline or localhost fallback

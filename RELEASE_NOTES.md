@@ -1,3 +1,15 @@
+# DLPHub v0.1.9
+
+Security hardening release:
+- Fixed Windows drive-prefix path traversal in backup deletion/restore.
+- Eliminated PowerShell command injection in firewall rule application and admin relaunch.
+- Validated mod/addon manifest paths and room codes before filesystem or URL operations.
+- Added RX token and IPv4 checks to the Wintun LAN engine and fixed reversed-marker panic on `gameinfo.gi` restore.
+- Hardened `open_download_url` with an HTTPS host allowlist.
+- Removed hardcoded admin/community nicknames from frontend UI and fixed DOM XSS in match history, scorecard, VIP devices, and lobby error display.
+
+---
+
 # DLPHub v0.1.8
 
 ## What's Changed
