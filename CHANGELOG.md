@@ -4,6 +4,15 @@ All notable changes to **DLPHub** are documented in this file.
 
 ---
 
+## [0.1.9] - 2026-12-29
+
+### Highlights & Security Hardening
+* **Voice Studio & LiveKit SFU:** Self-hosted zero-dependency Node.js 24+ voice/chat server with Ed25519 challenge-response auth (`DLP-VOICE-AUTH-V1`), LiveKit SFU with automatic P2P mesh load-shedding fallback, DeepFilterNet3 WASM + RNNoise + spectral DSP noise suppression, and 720p@24fps screen share with WASAPI loopback audio.
+* **Fluxer Pure Matte Studio UI:** Unified desktop/web frontend with `Vazirmatn` + `dir="auto"` Persian BiDi support, 90 vector dividers, 50 procedural banner VFX (auto-paused when unfocused/off-screen), and accessibility/overflow hardening.
+* **Security & Reliability:** Fixed Windows drive-prefix path traversal in backup commands, eliminated PowerShell command injection in firewall/admin helpers, added DPAPI-sealed website session tokens, enforced strict Tauri CSP and HTTPS allowlists, and added `voice-server/tests/security.test.mjs` to CI.
+
+---
+
 ## [0.1.6] - 2026-11-06
 
 [English](#english-016) | [فارسی](#فارسی-016)

@@ -47,19 +47,27 @@ src-tauri/*.py
 !README.md
 !CHANGELOG.md
 !RELEASE_NOTES.md
+!AGENTS.md
+!DESIGN.md
+!.agents/**
 docs/
 
 # Tools, helper scripts & previews
 tools/
-scripts/
+scripts/*
+!scripts/dlp_preflight.py
+!scripts/verify_css.cjs
+!scripts/pack-voice-web.mjs
 ui/preview-*.html
+.stitch/
+.cloud-attachments/
+scratch/
 
 # Release artifacts, executables & bundles (>100MB)
 release_dist/
 *.full
 payload.zip.full
 *.zip
-!src-tauri/payload.zip
 DLPHub.exe
 *.exe
 
@@ -79,4 +87,8 @@ admin_config.json
 
 # VPS coordinator data & secrets
 vps_data/
+
+# Self-hosted voice server runtime database, uploads & generated bundle
+voice-server/data/
+voice-server/dist-web/
 

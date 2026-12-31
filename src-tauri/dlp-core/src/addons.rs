@@ -27,11 +27,11 @@ pub fn high_slot_name(name: &str) -> String {
         "pak03_dir.vpk" => "pak93_dir.vpk".to_string(),
         "pak04_dir.vpk" => "pak94_dir.vpk".to_string(),
         "pak05_dir.vpk" => "pak95_dir.vpk".to_string(),
-        "pak31_dir.vpk" => "pak96_dir.vpk".to_string(),
-        "pak33_dir.vpk" => "pak97_dir.vpk".to_string(),
-        "pak06_dir.vpk" => "pak98_dir.vpk".to_string(),
-        "pak08_dir.vpk" => "pak98_dir.vpk".to_string(),
+        "pak06_dir.vpk" => "pak96_dir.vpk".to_string(),
+        "pak08_dir.vpk" => "pak97_dir.vpk".to_string(),
         "pak26_dir.vpk" => "pak98_dir.vpk".to_string(),
+        "pak31_dir.vpk" => "pak88_dir.vpk".to_string(),
+        "pak33_dir.vpk" => "pak89_dir.vpk".to_string(),
         "pak54_dir.vpk" => "pak99_dir.vpk".to_string(),
         other => other.to_string(),
     }
@@ -147,22 +147,16 @@ pub fn install_addons(src: &Path, dst: &Path, only: &str, exclude: &str) -> std:
         let target = dst.join(&target_name);
 
         if target.is_file() {
-            if !owned.contains(&target_name) && pak_number(&target_name).is_none() {
-                if let Ok(m) = target.metadata() {
-                    if m.len() != src_len {
-                        rep.kept_user.push(fname.clone());
-                        continue;
-                    }
-                }
-            }
             if let Ok(m) = target.metadata() {
                 if m.len() == src_len {
+                    // Never claim ownership of a pre-existing user file we did not install.
                     rep.skipped.push(target_name.clone());
-                    if !installed.contains(&target_name) {
-                        installed.push(target_name);
-                    }
                     continue;
                 }
+            }
+            if !owned.contains(&target_name) && pak_number(&target_name).is_none() {
+                rep.kept_user.push(fname.clone());
+                continue;
             }
         }
 
@@ -232,6 +226,21 @@ mod tests {
     }
 
     #[test]
+    fn high_slots_are_distinct() {
+        let names = [
+            "pak01_dir.vpk", "pak02_dir.vpk", "pak03_dir.vpk", "pak04_dir.vpk",
+            "pak05_dir.vpk", "pak06_dir.vpk", "pak08_dir.vpk", "pak26_dir.vpk",
+            "pak31_dir.vpk", "pak33_dir.vpk", "pak54_dir.vpk",
+        ];
+        let mapped: std::collections::HashSet<_> = names.iter().map(|n| high_slot_name(n)).collect();
+        // Verify pak06, pak08, pak26 do not collide with each other.
+        assert_ne!(high_slot_name("pak06_dir.vpk"), high_slot_name("pak08_dir.vpk"));
+        assert_ne!(high_slot_name("pak08_dir.vpk"), high_slot_name("pak26_dir.vpk"));
+        assert_ne!(high_slot_name("pak06_dir.vpk"), high_slot_name("pak26_dir.vpk"));
+        assert_eq!(mapped.len(), names.len());
+    }
+
+    #[test]
     fn identical_size_skipped_not_in_manifest() {
         let (src, dst) = setup("same");
         touch(&src.join("pak04_dir.vpk"), 10);
@@ -239,8 +248,7 @@ mod tests {
         let rep = install_addons(&src, &dst, "", "").unwrap();
         assert!(rep.skipped.contains(&"pak94_dir.vpk".to_string()));
         assert!(rep.added.is_empty());
-        let man = std::fs::read_to_string(dst.parent().unwrap().join("addons_manifest.txt")).unwrap();
-        assert!(man.contains("pak94_dir.vpk"));
+        assert!(!dst.parent().unwrap().join("addons_manifest.txt").exists());
     }
 
     #[test]

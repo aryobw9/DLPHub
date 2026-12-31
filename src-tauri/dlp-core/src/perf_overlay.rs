@@ -178,18 +178,39 @@ pub fn strip_overlay(text: &str) -> (String, Option<AppliedOverlayInfo>) {
     (out, applied)
 }
 
+fn is_safe_convar_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-'))
+}
+
+fn is_safe_video_val(val: &str) -> bool {
+    !val.is_empty() && val.len() <= 64 && crate::kvedit::is_safe_kv_value(val)
+}
+
+fn is_valid_fps_limit(fps: &str) -> bool {
+    fps == "DEFAULT" || fps.parse::<u32>().is_ok_and(|n| n <= 1000)
+}
+
 fn restore_line_value(line: &str, old_val: &str) -> Option<String> {
     let trimmed_right = line.trim_end();
+    // Extract just the quoted original value so trailing comments do not leak into the value.
+    let clean_val = if let Some(rest) = old_val.trim_start().strip_prefix('"') {
+        let end = rest.find('"')?;
+        &rest[..end]
+    } else {
+        old_val.split_whitespace().next()?
+    };
     if trimmed_right.ends_with('"') {
         let without_last_quote = &trimmed_right[..trimmed_right.len() - 1];
         if let Some(open_quote) = without_last_quote.rfind('"') {
             let prefix = &trimmed_right[..open_quote];
-            let clean_val = old_val.trim_matches('"');
             return Some(format!("{prefix}\"{clean_val}\""));
         }
     } else if let Some(last_space) = trimmed_right.rfind(|c: char| c == ' ' || c == '\t') {
         let prefix = &trimmed_right[..=last_space];
-        let clean_val = old_val.trim_matches('"');
         return Some(format!("{prefix}{clean_val}"));
     }
     None
@@ -213,24 +234,30 @@ pub fn apply_overlay(live_text: &str, req: &OptimizationRequest) -> Result<Strin
         }
 
         let val = match &entry.value {
-            Some(v) => v.clone(),
-            None => continue,
+            Some(v) if crate::kvedit::is_safe_kv_value(v) => v.clone(),
+            _ => continue,
         };
 
         if first_seg == "convars" && entry.path.len() >= 2 {
             let key = entry.path[1..].join("/");
-            convar_map.insert(key.to_ascii_lowercase(), val);
+            if is_safe_convar_key(&key) {
+                convar_map.insert(key.to_ascii_lowercase(), val);
+            }
         }
     }
 
     if let Some(fov) = req.fov {
-        convar_map.insert("citadel_camera_hero_fov".to_string(), fov.to_string());
+        convar_map.insert("citadel_camera_hero_fov".to_string(), fov.clamp(70, 120).to_string());
     }
 
     if req.aspect_ratio_enabled {
         if let Some(ar) = &req.aspect_ratio {
-            if !ar.is_empty() {
-                convar_map.insert("r_aspectratio".to_string(), ar.clone());
+            let t = ar.trim();
+            if !t.is_empty()
+                && crate::kvedit::is_safe_kv_value(t)
+                && t.parse::<f64>().is_ok_and(|n| n.is_finite() && (1.0..=4.0).contains(&n))
+            {
+                convar_map.insert("r_aspectratio".to_string(), t.to_string());
             }
         }
     } else {
@@ -247,19 +274,33 @@ pub fn apply_overlay(live_text: &str, req: &OptimizationRequest) -> Result<Strin
 
     let mut existing_convars: HashSet<String> = HashSet::new();
     let mut in_convars_scan = false;
+    let mut scan_depth: i32 = 0;
     for line in clean_text.lines() {
         let trimmed = line.trim();
-        if !in_convars_scan && (trimmed.eq_ignore_ascii_case("convars") || trimmed.eq_ignore_ascii_case("\"convars\"")) {
+        let lower = trimmed.to_ascii_lowercase();
+        if !in_convars_scan
+            && (lower == "convars"
+                || lower == "\"convars\""
+                || lower.starts_with("convars {")
+                || lower.starts_with("convars{")
+                || lower.starts_with("\"convars\" {")
+                || lower.starts_with("\"convars\"{"))
+        {
             in_convars_scan = true;
+            scan_depth = line.matches('{').count() as i32 - line.matches('}').count() as i32;
             continue;
         }
         if in_convars_scan {
-            if trimmed.contains('}') {
-                in_convars_scan = false;
-                continue;
+            let opens = line.matches('{').count() as i32;
+            let closes = line.matches('}').count() as i32;
+            if scan_depth == 1 {
+                if let Some((k, _, _, _)) = parse_convar_line(line) {
+                    existing_convars.insert(k.to_ascii_lowercase());
+                }
             }
-            if let Some((k, _, _, _)) = parse_convar_line(line) {
-                existing_convars.insert(k.to_ascii_lowercase());
+            scan_depth += opens - closes;
+            if scan_depth <= 0 && (opens > 0 || closes > 0) {
+                in_convars_scan = false;
             }
         }
     }
@@ -268,23 +309,65 @@ pub fn apply_overlay(live_text: &str, req: &OptimizationRequest) -> Result<Strin
     let mut out = String::with_capacity(clean_text.len() + 8192);
 
     let mut in_convars = false;
+    let mut convars_depth: i32 = 0;
     let mut injected_block = false;
     let eol = if clean_text.contains("\r\n") { "\r\n" } else { "\n" };
+    let safe_preset_id: String = req
+        .preset_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    let safe_preset_name: String = req
+        .preset_name
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .take(80)
+        .collect();
 
     for line in lines {
         let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
 
-        if !in_convars && (trimmed.eq_ignore_ascii_case("convars") || trimmed.eq_ignore_ascii_case("\"convars\"")) {
+        if !in_convars
+            && (lower == "convars"
+                || lower == "\"convars\""
+                || lower.starts_with("convars {")
+                || lower.starts_with("convars{")
+                || lower.starts_with("\"convars\" {")
+                || lower.starts_with("\"convars\"{"))
+        {
             in_convars = true;
+            let opens = line.matches('{').count() as i32;
+            let closes = line.matches('}').count() as i32;
+            convars_depth = opens - closes;
             out.push_str(line);
             out.push_str(eol);
+            if opens > 0 && !injected_block {
+                let mut new_keys: Vec<(&String, &String)> = convar_map
+                    .iter()
+                    .filter(|(k, _)| !existing_convars.contains(*k))
+                    .collect();
+                new_keys.sort_by_key(|(k, _)| *k);
+                out.push_str(&format!("\t\t{BEGIN_MARKER_PREFIX} (config={safe_preset_id} level={}){eol}", req.level));
+                out.push_str(&format!("\t\t// {safe_preset_name} {CREDIT_TAG}{eol}"));
+                for (k, v) in new_keys {
+                    out.push_str(&format!("\t\t\"{k}\"\t\t\t\t\t\t\"{v}\"{eol}"));
+                }
+                out.push_str(&format!("\t\t{END_MARKER}{eol}"));
+                injected_block = true;
+            }
+            if opens > 0 && convars_depth <= 0 {
+                in_convars = false;
+            }
             continue;
         }
 
         if in_convars {
-            let opens = line.matches('{').count();
+            let opens = line.matches('{').count() as i32;
+            let closes = line.matches('}').count() as i32;
 
-            if opens > 0 && !injected_block {
+            if opens > 0 && convars_depth == 0 && !injected_block {
                 out.push_str(line);
                 out.push_str(eol);
 
@@ -294,8 +377,8 @@ pub fn apply_overlay(live_text: &str, req: &OptimizationRequest) -> Result<Strin
                     .collect();
                 new_keys.sort_by_key(|(k, _)| *k);
 
-                out.push_str(&format!("\t\t{BEGIN_MARKER_PREFIX} (config={} level={}){eol}", req.preset_id, req.level));
-                out.push_str(&format!("\t\t// {} {CREDIT_TAG}{eol}", req.preset_name));
+                out.push_str(&format!("\t\t{BEGIN_MARKER_PREFIX} (config={safe_preset_id} level={}){eol}", req.level));
+                out.push_str(&format!("\t\t// {safe_preset_name} {CREDIT_TAG}{eol}"));
 
                 for (k, v) in new_keys {
                     out.push_str(&format!("\t\t\"{k}\"\t\t\t\t\t\t\"{v}\"{eol}"));
@@ -303,22 +386,27 @@ pub fn apply_overlay(live_text: &str, req: &OptimizationRequest) -> Result<Strin
                 out.push_str(&format!("\t\t{END_MARKER}{eol}"));
 
                 injected_block = true;
+                convars_depth += opens - closes;
                 continue;
             }
 
-            if let Some((k, prefix_end, val_str, suffix)) = parse_convar_line(line) {
-                let k_lower = k.to_ascii_lowercase();
-                if let Some(target_val) = convar_map.get(&k_lower) {
-                    if normalize_val(val_str) != normalize_val(target_val) {
-                        let prefix = &line[..prefix_end];
-                        out.push_str(prefix);
-                        out.push_str(&format!("\"{target_val}\"{WAS_TAG}\"{val_str}\"{suffix}{eol}"));
-                        continue;
+            if convars_depth == 1 {
+                if let Some((k, prefix_end, val_str, suffix)) = parse_convar_line(line) {
+                    let k_lower = k.to_ascii_lowercase();
+                    if let Some(target_val) = convar_map.get(&k_lower) {
+                        if normalize_val(val_str) != normalize_val(target_val) {
+                            let prefix = &line[..prefix_end];
+                            out.push_str(prefix);
+                            out.push_str(&format!("\"{target_val}\"{WAS_TAG}\"{val_str}\"{suffix}{eol}"));
+                            convars_depth += opens - closes;
+                            continue;
+                        }
                     }
                 }
             }
 
-            if in_convars && trimmed.contains('}') {
+            convars_depth += opens - closes;
+            if convars_depth <= 0 && (opens > 0 || closes > 0) {
                 in_convars = false;
             }
         }
@@ -363,7 +451,8 @@ fn parse_convar_line(line: &str) -> Option<(&str, usize, &str, &str)> {
     }
 }
 
-/// Merges video settings into the user's video.txt while STRICTLY preserving identity keys
+/// Merges video settings into the user's video.txt while preserving identity keys
+/// and inserting any missing target keys before the closing `}`.
 pub fn merge_video_settings(
     user_video: &str,
     video_settings: &[VideoSetting],
@@ -379,36 +468,63 @@ pub fn merge_video_settings(
         } else {
             format!("setting.{}", vs.key)
         };
-        setting_map.insert(key_clean, vs.value.clone());
+        if is_safe_convar_key(&key_clean) && is_safe_video_val(&vs.value) {
+            setting_map.insert(key_clean, vs.value.clone());
+        }
     }
 
     if let Some(f) = fov {
         setting_map.insert("setting.fov".to_string(), f.min(90).to_string());
     }
     if let Some(fps) = fps_limit {
-        if fps != "DEFAULT" && !fps.is_empty() {
-            setting_map.insert("setting.fps_max".to_string(), fps.to_string());
+        let t = fps.trim();
+        if t != "DEFAULT" && !t.is_empty() && is_valid_fps_limit(t) {
+            setting_map.insert("setting.fps_max".to_string(), t.to_string());
         }
     }
 
     let eol = if user_video.contains("\r\n") { "\r\n" } else { "\n" };
     let mut out = String::with_capacity(user_video.len() + 1024);
+    let mut matched: HashSet<String> = HashSet::new();
 
     for line in user_video.lines() {
         if let Some((k, _v)) = crate::kvedit::parse_kv(line) {
             if IDENTITY_KEYS.contains(&k) {
+                matched.insert(k.to_string());
                 out.push_str(line);
                 out.push_str(eol);
                 continue;
             }
 
             if let Some(new_val) = setting_map.get(k) {
-                out.push_str(&format!("\"{k}\"\t\t\"{new_val}\"{eol}"));
+                matched.insert(k.to_string());
+                out.push_str(&format!("\t\"{k}\"\t\t\"{new_val}\"{eol}"));
                 continue;
             }
         }
         out.push_str(line);
         out.push_str(eol);
+    }
+
+    let mut missing: Vec<(&String, &String)> = setting_map
+        .iter()
+        .filter(|(k, _)| !IDENTITY_KEYS.contains(&k.as_str()) && !matched.contains(*k))
+        .collect();
+    missing.sort_by_key(|(k, _)| *k);
+
+    if !missing.is_empty() {
+        if let Some(brace_idx) = out.rfind('}') {
+            let mut final_out = String::with_capacity(out.len() + missing.len() * 48);
+            final_out.push_str(&out[..brace_idx]);
+            for (k, v) in missing {
+                final_out.push_str(&format!("\t\"{k}\"\t\t\"{v}\"{eol}"));
+            }
+            final_out.push_str(&out[brace_idx..]);
+            return final_out;
+        }
+        for (k, v) in missing {
+            out.push_str(&format!("\t\"{k}\"\t\t\"{v}\"{eol}"));
+        }
     }
 
     out
@@ -473,31 +589,33 @@ pub fn apply_optimization_flow(
 
     if req.level >= 2 || req.fov.is_some() || req.fps_limit.is_some() {
         if vd_path.exists() {
-            let _ = crate::backup::set_readonly(&vd_path, false);
-            if let Ok(curr_video) = std::fs::read_to_string(&vd_path) {
-                let v_settings = if req.level >= 2 {
-                    &req.video_settings[..]
+            crate::backup::set_readonly(&vd_path, false)
+                .map_err(|e| format!("Failed to unlock video.txt: {e}"))?;
+            let curr_video = std::fs::read_to_string(&vd_path)
+                .map_err(|e| format!("Failed to read video.txt: {e}"))?;
+            let v_settings = if req.level >= 2 {
+                &req.video_settings[..]
+            } else {
+                &[][..]
+            };
+            let merged_v = merge_video_settings(
+                &curr_video,
+                v_settings,
+                req.fov,
+                req.fps_limit.as_deref(),
+            );
+            std::fs::write(&vd_path, merged_v)
+                .map_err(|e| format!("Failed to write video.txt: {e}"))?;
+            let _ = crate::backup::set_readonly(&vd_path, true);
+            log.push(crate::install::StepLog {
+                step: "video.txt".into(),
+                detail: if req.level >= 2 {
+                    "merged optimized video settings (resolution preserved)".into()
                 } else {
-                    &[][..]
-                };
-                let merged_v = merge_video_settings(
-                    &curr_video,
-                    v_settings,
-                    req.fov,
-                    req.fps_limit.as_deref(),
-                );
-                let _ = std::fs::write(&vd_path, merged_v);
-                let _ = crate::backup::set_readonly(&vd_path, true);
-                log.push(crate::install::StepLog {
-                    step: "video.txt".into(),
-                    detail: if req.level >= 2 {
-                        "merged optimized video settings (resolution preserved)".into()
-                    } else {
-                        "updated fov / fps_max in video.txt".into()
-                    },
-                    skipped: false,
-                });
-            }
+                    "updated fov / fps_max in video.txt".into()
+                },
+                skipped: false,
+            });
         }
     }
 
@@ -541,7 +659,7 @@ pub fn apply_optimization_flow(
     }
 
     let mut s = crate::settings::load_from(data_dir);
-    if let Some(f) = req.fov { s.fov = f; }
+    if let Some(f) = req.fov { s.fov = f.clamp(70, 120); }
     if let Some(ar) = &req.aspect_ratio { s.aspect_ratio = ar.clone(); }
     s.aspect_ratio_enabled = req.aspect_ratio_enabled;
     s.stop_cloth_anim = req.cloth_sim_stop;
@@ -550,7 +668,8 @@ pub fn apply_optimization_flow(
     s.higher_brightness = req.higher_brightness;
     s.reduce_clutter = req.reduce_clutter;
     s.hero_potato = req.hero_potato;
-    let _ = crate::settings::save(&s);
+    crate::settings::save_to(data_dir, &s)
+        .map_err(|e| format!("Failed saving settings: {e}"))?;
 
     Ok(log)
 }
@@ -566,28 +685,35 @@ pub fn apply_fov_only_flow(
     let gi_path = deadlock_path.join("game").join("citadel").join("gameinfo.gi");
 
     if vd_path.exists() {
-        let _ = crate::backup::set_readonly(&vd_path, false);
-        if let Ok(curr_video) = std::fs::read_to_string(&vd_path) {
-            let merged = merge_video_settings(&curr_video, &[], Some(fov), None);
-            let _ = std::fs::write(&vd_path, merged);
-            let _ = crate::backup::set_readonly(&vd_path, true);
-        }
+        crate::backup::set_readonly(&vd_path, false)
+            .map_err(|e| format!("Failed to unlock video.txt: {e}"))?;
+        let curr_video = std::fs::read_to_string(&vd_path)
+            .map_err(|e| format!("Failed to read video.txt: {e}"))?;
+        let merged = merge_video_settings(&curr_video, &[], Some(fov), None);
+        std::fs::write(&vd_path, merged)
+            .map_err(|e| format!("Failed to write video.txt: {e}"))?;
+        let _ = crate::backup::set_readonly(&vd_path, true);
     }
 
     if gi_path.exists() {
         let _ = crate::backup::set_readonly(&gi_path, false);
-        if let Ok(curr_gi) = std::fs::read_to_string(&gi_path) {
-            let ar_target = if aspect_ratio_enabled { Some(aspect_ratio) } else { None };
-            let patched_gi = crate::kvedit::set_aspect_ratio(&curr_gi, ar_target);
-            let _ = std::fs::write(&gi_path, patched_gi);
-        }
+        let curr_gi = std::fs::read_to_string(&gi_path)
+            .map_err(|e| format!("Failed to read gameinfo.gi: {e}"))?;
+        let ar_target = if aspect_ratio_enabled { Some(aspect_ratio) } else { None };
+        let patched_gi = crate::kvedit::set_aspect_ratio(&curr_gi, ar_target);
+        std::fs::write(&gi_path, patched_gi)
+            .map_err(|e| format!("Failed to write gameinfo.gi: {e}"))?;
     }
 
     let mut s = if let Some(d) = data_dir { crate::settings::load_from(d) } else { crate::settings::load() };
-    s.fov = fov.min(90);
+    s.fov = fov.clamp(70, 90);
     s.aspect_ratio = aspect_ratio.to_string();
     s.aspect_ratio_enabled = aspect_ratio_enabled;
-    let _ = crate::settings::save(&s);
+    if let Some(d) = data_dir {
+        crate::settings::save_to(d, &s).map_err(|e| format!("Failed saving settings: {e}"))?;
+    } else {
+        crate::settings::save(&s).map_err(|e| format!("Failed saving settings: {e}"))?;
+    }
 
     let ar_display = if aspect_ratio_enabled { aspect_ratio } else { "default" };
     Ok(format!("Applied FOV: {}° and Aspect Ratio: {}", fov, ar_display))
@@ -598,22 +724,32 @@ pub fn apply_fps_only_flow(
     fps_limit: &str,
     data_dir: Option<&std::path::Path>,
 ) -> Result<String, String> {
+    let trimmed = fps_limit.trim();
+    if !is_valid_fps_limit(trimmed) {
+        return Err("FPS limit must be DEFAULT or 0..=1000".into());
+    }
     let vd_path = deadlock_path.join("game").join("citadel").join("cfg").join("video.txt");
 
     if vd_path.exists() {
-        let _ = crate::backup::set_readonly(&vd_path, false);
-        if let Ok(curr_video) = std::fs::read_to_string(&vd_path) {
-            let merged = merge_video_settings(&curr_video, &[], None, Some(fps_limit));
-            let _ = std::fs::write(&vd_path, merged);
-            let _ = crate::backup::set_readonly(&vd_path, true);
-        }
+        crate::backup::set_readonly(&vd_path, false)
+            .map_err(|e| format!("Failed to unlock video.txt: {e}"))?;
+        let curr_video = std::fs::read_to_string(&vd_path)
+            .map_err(|e| format!("Failed to read video.txt: {e}"))?;
+        let merged = merge_video_settings(&curr_video, &[], None, Some(trimmed));
+        std::fs::write(&vd_path, merged)
+            .map_err(|e| format!("Failed to write video.txt: {e}"))?;
+        let _ = crate::backup::set_readonly(&vd_path, true);
     }
 
     let mut s = if let Some(d) = data_dir { crate::settings::load_from(d) } else { crate::settings::load() };
-    s.fps_max = fps_limit.parse::<u32>().ok();
-    let _ = crate::settings::save(&s);
+    s.fps_max = trimmed.parse::<u32>().ok();
+    if let Some(d) = data_dir {
+        crate::settings::save_to(d, &s).map_err(|e| format!("Failed saving settings: {e}"))?;
+    } else {
+        crate::settings::save(&s).map_err(|e| format!("Failed saving settings: {e}"))?;
+    }
 
-    Ok(format!("Applied FPS Limit: {} to video.txt", fps_limit))
+    Ok(format!("Applied FPS Limit: {} to video.txt", trimmed))
 }
 
 pub fn revert_optimization_flow(
@@ -648,19 +784,23 @@ pub fn revert_optimization_flow(
         }
     }
 
+    let vd_path = citadel.join("cfg").join("video.txt");
+    if vd_path.exists() {
+        let _ = crate::backup::set_readonly(&vd_path, false);
+    }
+
     let addons_dir = citadel.join("addons");
     let man = citadel.join("addons_manifest.txt");
     let mut removed_count = 0;
     if man.is_file() {
         if let Ok(content) = std::fs::read_to_string(&man) {
             for ln in content.lines() {
-                let n = ln.trim();
-                if n.is_empty() || n.contains('/') || n.contains('\\') || n.contains("..") || n == "." {
-                    continue;
-                }
+                let Some(n) = crate::backup::validate_manifest_addon_name(ln) else { continue };
                 let p = addons_dir.join(n);
-                if p.is_file() && std::fs::remove_file(&p).is_ok() {
-                    removed_count += 1;
+                if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                    if !meta.file_type().is_symlink() && meta.is_file() && std::fs::remove_file(&p).is_ok() {
+                        removed_count += 1;
+                    }
                 }
             }
         }
@@ -785,5 +925,49 @@ mod tests {
         assert!(merged.contains(r#""setting.r_citadel_shadow_quality"		"0""#));
         assert!(merged.contains(r#""setting.r_citadel_ssao_quality"		"0""#));
         assert!(merged.contains(r#""setting.fov"		"90""#));
+        assert!(merged.contains(r#""setting.fps_max"		"144""#));
+    }
+
+    #[test]
+    fn test_overlay_rejects_injection_and_handles_inline_brace() {
+        let base = "GameInfo\n{\n\tConVars {\n\t\t\"r_shadows\"\t\"1\" // orig\n\t}\n}\n";
+        let req = OptimizationRequest {
+            level: 1,
+            preset_id: "safe\"id".to_string(),
+            preset_name: "Safe\nName".to_string(),
+            entries: vec![
+                ConfigEntry {
+                    path: vec!["ConVars".to_string(), "r_shadows".to_string()],
+                    value: Some("0\"\n\"sv_cheats\" \"1".to_string()),
+                },
+                ConfigEntry {
+                    path: vec!["ConVars".to_string(), "bad key!".to_string()],
+                    value: Some("1".to_string()),
+                },
+                ConfigEntry {
+                    path: vec!["ConVars".to_string(), "cl_test".to_string()],
+                    value: Some("1".to_string()),
+                },
+            ],
+            video_settings: vec![],
+            include_engine_sections: false,
+            fov: None,
+            aspect_ratio: None,
+            aspect_ratio_enabled: false,
+            fps_limit: None,
+            cloth_sim_stop: false,
+            ragdoll_fade: false,
+            better_breakables: false,
+            higher_brightness: false,
+            reduce_clutter: false,
+            hero_potato: false,
+            deadlock_path: String::new(),
+        };
+        let patched = apply_overlay(base, &req).unwrap();
+        assert!(!patched.contains("sv_cheats"));
+        assert!(!patched.contains("bad key!"));
+        assert!(patched.contains("\"cl_test\""));
+        let (stripped, _) = strip_overlay(&patched);
+        assert!(stripped.contains("\"r_shadows\"\t\"1\""));
     }
 }

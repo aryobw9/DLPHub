@@ -1,12 +1,13 @@
 # DLPHub v0.1.9
 
-Security hardening release:
+Voice Studio & security hardening release:
+- Added self-hosted Voice Studio with Ed25519 challenge-response auth, LiveKit SFU + automatic P2P mesh load-shedding fallback, DeepFilterNet3 WASM / RNNoise / spectral DSP noise suppression, and 720p@24fps screen share with WASAPI loopback audio.
 - Fixed Windows drive-prefix path traversal in backup deletion/restore.
 - Eliminated PowerShell command injection in firewall rule application and admin relaunch.
 - Validated mod/addon manifest paths and room codes before filesystem or URL operations.
 - Added RX token and IPv4 checks to the Wintun LAN engine and fixed reversed-marker panic on `gameinfo.gi` restore.
-- Hardened `open_download_url` with an HTTPS host allowlist.
-- Removed hardcoded admin/community nicknames from frontend UI and fixed DOM XSS in match history, scorecard, VIP devices, and lobby error display.
+- Hardened `open_download_url` with an HTTPS host allowlist and closed avatar/banner link edge cases.
+- Removed hardcoded admin/community nicknames from frontend UI, fixed DOM XSS, hardened desktop/web parity, and added automated voice-server security tests to CI.
 
 ---
 

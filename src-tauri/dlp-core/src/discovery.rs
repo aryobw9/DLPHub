@@ -61,8 +61,22 @@ fn registry_steam_path() -> Option<String> {
     #[cfg(windows)]
     {
         let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
-        let key = hkcu.open_subkey(STEAM_REG_KEY).ok()?;
-        key.get_value::<String, _>("SteamPath").ok()
+        if let Ok(key) = hkcu.open_subkey(STEAM_REG_KEY) {
+            if let Ok(val) = key.get_value::<String, _>("SteamPath") {
+                if !val.trim().is_empty() {
+                    return Some(val);
+                }
+            }
+        }
+        let hklm = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE);
+        if let Ok(key) = hklm.open_subkey(r"SOFTWARE\WOW6432Node\Valve\Steam") {
+            if let Ok(val) = key.get_value::<String, _>("InstallPath") {
+                if !val.trim().is_empty() {
+                    return Some(val);
+                }
+            }
+        }
+        None
     }
     #[cfg(not(windows))]
     {
@@ -71,8 +85,11 @@ fn registry_steam_path() -> Option<String> {
 }
 
 fn drive_scan_candidates() -> Vec<String> {
-    let mut v = Vec::new();
-    for d in ["C", "D", "E", "F", "G"] {
+    let mut v = vec![
+        r"C:\Program Files (x86)\Steam".to_string(),
+        r"C:\Program Files\Steam".to_string(),
+    ];
+    for d in 'C'..='Z' {
         v.push(format!("{d}:\\SteamLibrary"));
         v.push(format!("{d}:\\Steam"));
     }

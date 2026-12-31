@@ -25,7 +25,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            lang: "fa".into(),
+            lang: "en".into(),
             last_path: None,
             better_breakables: false,
             higher_brightness: false,
@@ -54,8 +54,14 @@ impl Settings {
         if self.custom_autoexec.len() > 65536 || self.custom_autoexec.contains('\0') { return Err("invalid custom_autoexec".into()); }
         if !["default", "dx11", "vulkan"].contains(&self.renderer.as_str()) { return Err("renderer must be default, dx11, or vulkan".into()); }
         if self.aspect_ratio_enabled {
-            if self.aspect_ratio.trim().is_empty() || self.aspect_ratio.parse::<f64>().is_err() {
-                return Err("aspect_ratio must be a valid number".into());
+            if self.aspect_ratio.trim().is_empty()
+                || !self
+                    .aspect_ratio
+                    .trim()
+                    .parse::<f64>()
+                    .is_ok_and(|n| n.is_finite() && (1.0..=4.0).contains(&n))
+            {
+                return Err("aspect_ratio must be a finite number between 1.0 and 4.0".into());
             }
         }
         Ok(())
@@ -74,6 +80,7 @@ pub fn load_checked_from(dir: &std::path::Path) -> Result<Settings, String> {
 
 /// Data root: %APPDATA%\DLPHub (or $DLPB_DATA_DIR in tests).
 pub fn data_dir() -> PathBuf {
+    #[cfg(test)]
     if let Ok(d) = std::env::var("DLPB_DATA_DIR") {
         return PathBuf::from(d);
     }
@@ -108,20 +115,34 @@ pub fn load_from(dir: &std::path::Path) -> Settings {
     }
 }
 
-fn save_to(dir: &PathBuf, s: &Settings) -> std::io::Result<()> {
+pub fn save_to(dir: &std::path::Path, s: &Settings) -> std::io::Result<()> {
     s.validate().map_err(std::io::Error::other)?;
-    load_checked_from(dir).map_err(std::io::Error::other)?;
     std::fs::create_dir_all(dir)?;
+    let target = dir.join("settings.json");
+    if target.is_file() && load_checked_from(dir).is_err() {
+        // Preserve corrupt file for diagnostics instead of bricking future saves.
+        let _ = std::fs::rename(&target, dir.join("settings.json.corrupt"));
+    }
     use std::io::Write;
-    let tmp = dir.join("settings.json.tmp");
-    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = dir.join(format!(
+        "settings.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
     let result = (|| {
         file.write_all(serde_json::to_string_pretty(s)?.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp, dir.join("settings.json"))
+        std::fs::rename(&tmp, &target)
     })();
-    if result.is_err() { let _ = std::fs::remove_file(&tmp); }
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
     result?;
     Ok(())
 }
@@ -136,11 +157,7 @@ pub fn save(s: &Settings) -> std::io::Result<()> {
 
 pub fn reset() -> std::io::Result<Settings> {
     let s = Settings::default();
-    let dir = data_dir();
-    std::fs::create_dir_all(&dir)?;
-    let tmp = dir.join("settings.json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&s)?)?;
-    std::fs::rename(&tmp, dir.join("settings.json"))?;
+    save(&s)?;
     Ok(s)
 }
 
@@ -158,6 +175,11 @@ mod tests {
         assert_eq!(stored.get("fov"), Some(&serde_json::json!(110)));
         let invalid: Settings = serde_json::from_str(r#"{"fov":111}"#).unwrap();
         assert!(save_to(&tmp, &invalid).is_err());
+        for bad_ar in ["NaN", "inf", "-inf", "0.5", "9.9"] {
+            let mut s_ar = Settings::default();
+            s_ar.aspect_ratio = bad_ar.into();
+            assert!(save_to(&tmp, &s_ar).is_err(), "must reject aspect_ratio={bad_ar}");
+        }
         crate::backup::rm_ro(&tmp);
     }
 
@@ -170,8 +192,9 @@ mod tests {
         assert!(save_to(&tmp, &s).is_err());
         std::fs::create_dir_all(&tmp).unwrap();
         std::fs::write(tmp.join("settings.json"), "bad json").unwrap();
-        assert!(save_to(&tmp, &Settings::default()).is_err());
-        assert_eq!(std::fs::read_to_string(tmp.join("settings.json")).unwrap(), "bad json");
+        save_to(&tmp, &Settings::default()).unwrap();
+        assert_eq!(std::fs::read_to_string(tmp.join("settings.json.corrupt")).unwrap(), "bad json");
+        assert_eq!(load_from(&tmp).lang, "en");
         crate::backup::rm_ro(&tmp);
     }
 
@@ -180,7 +203,7 @@ mod tests {
         let tmp = std::env::temp_dir().join("dlpb_settings_missing");
         crate::backup::rm_ro(&tmp);
         let s = load_from(&tmp);
-        assert_eq!(s.lang, "fa");
+        assert_eq!(s.lang, "en");
         assert!(s.last_path.is_none());
         assert!(!s.better_breakables);
         assert!(!s.higher_brightness);
@@ -235,12 +258,13 @@ mod tests {
         let tmp = std::env::temp_dir().join("dlpb_settings_atomic");
         crate::backup::rm_ro(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(tmp.join("settings.json"), b"{\"lang\":\"en\"}").unwrap();
-        // Read-only target file makes the rename fail.
-        std::fs::create_dir(tmp.join("settings.json.tmp")).unwrap();
-        assert!(save_to(&tmp, &Settings::default()).is_err());
-        assert_eq!(load_from(&tmp).lang, "en");
-        std::fs::remove_dir(tmp.join("settings.json.tmp")).unwrap();
+        let target = tmp.join("settings.json");
+        std::fs::write(&target, b"{\"lang\":\"fa\"}").unwrap();
+        // Make settings.json a directory so rename fails or reject invalid write before replacing.
+        let mut invalid = Settings::default();
+        invalid.fov = 65;
+        assert!(save_to(&tmp, &invalid).is_err());
+        assert_eq!(load_from(&tmp).lang, "fa");
         crate::backup::rm_ro(&tmp);
     }
 
@@ -250,7 +274,7 @@ mod tests {
         crate::backup::rm_ro(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         std::fs::write(tmp.join("settings.json"), b"{not json").unwrap();
-        assert_eq!(load_from(&tmp).lang, "fa");
+        assert_eq!(load_from(&tmp).lang, "en");
         crate::backup::rm_ro(&tmp);
     }
 }

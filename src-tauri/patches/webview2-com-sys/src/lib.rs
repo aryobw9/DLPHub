@@ -11,7 +11,11 @@ pub mod Microsoft {
             pub mod Win32 {
                 mod windows_link {
                     extern "system" {
-                        fn LoadLibraryW(lpLibFileName: *const u16) -> *mut core::ffi::c_void;
+                        fn LoadLibraryExW(
+                            lpLibFileName: *const u16,
+                            hFile: *mut core::ffi::c_void,
+                            dwFlags: u32,
+                        ) -> *mut core::ffi::c_void;
                         fn GetModuleHandleW(lpModuleName: *const u16) -> *mut core::ffi::c_void;
                         fn GetProcAddress(
                             hModule: *mut core::ffi::c_void,
@@ -25,26 +29,47 @@ pub mod Microsoft {
                     }
 
                     const EMBEDDED_DLL: &[u8] = include_bytes!("../x64/WebView2Loader.dll");
+                    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+
+                    unsafe fn ensure_and_load(p: &std::path::Path) -> *mut core::ffi::c_void {
+                        if let Some(parent) = p.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let matches = std::fs::read(p).ok().as_deref() == Some(EMBEDDED_DLL);
+                        if !matches {
+                            if std::fs::write(p, EMBEDDED_DLL).is_err() {
+                                return core::ptr::null_mut();
+                            }
+                            if std::fs::read(p).ok().as_deref() != Some(EMBEDDED_DLL) {
+                                return core::ptr::null_mut();
+                            }
+                        }
+                        let wide: Vec<u16> = p
+                            .as_os_str()
+                            .to_string_lossy()
+                            .encode_utf16()
+                            .chain(core::iter::once(0))
+                            .collect();
+                        LoadLibraryExW(
+                            wide.as_ptr(),
+                            core::ptr::null_mut(),
+                            LOAD_WITH_ALTERED_SEARCH_PATH,
+                        )
+                    }
 
                     unsafe fn load_webview2_loader() -> *mut core::ffi::c_void {
-                        // 1. Check if already loaded in this process
+                        // 1. Reuse if already mapped in this process
                         let dll_name: [u16; 18] = [
                             'W' as u16, 'e' as u16, 'b' as u16, 'V' as u16, 'i' as u16, 'e' as u16,
                             'w' as u16, '2' as u16, 'L' as u16, 'o' as u16, 'a' as u16, 'd' as u16,
                             'e' as u16, 'r' as u16, '.' as u16, 'd' as u16, 'l' as u16, 0,
                         ];
-                        let mut handle = GetModuleHandleW(dll_name.as_ptr());
+                        let handle = GetModuleHandleW(dll_name.as_ptr());
                         if !handle.is_null() {
                             return handle;
                         }
 
-                        // 2. Try standard search paths (includes SetDllDirectory)
-                        handle = LoadLibraryW(dll_name.as_ptr());
-                        if !handle.is_null() {
-                            return handle;
-                        }
-
-                        // 3. Fallback to %APPDATA%\DLPHub\WebView2Loader.dll
+                        // 2. Verify exact embedded bytes at %APPDATA%\DLPHub\WebView2Loader.dll
                         let mut appdata_buf = [0u16; 32768];
                         let appdata_var: [u16; 8] = [
                             'A' as u16, 'P' as u16, 'P' as u16, 'D' as u16, 'A' as u16, 'T' as u16,
@@ -56,45 +81,21 @@ pub mod Microsoft {
                             32768,
                         );
                         if len > 0 && (len as usize) < 32000 {
-                            let subpath = "\\DLPHub\\WebView2Loader.dll";
-                            let mut i = len as usize;
-                            for c in subpath.encode_utf16() {
-                                appdata_buf[i] = c;
-                                i += 1;
-                            }
-                            appdata_buf[i] = 0;
-
-                            handle = LoadLibraryW(appdata_buf.as_ptr());
-                            if !handle.is_null() {
-                                return handle;
-                            }
-
-                            // If file does not exist, extract it from embedded bytes
-                            let path_str = String::from_utf16_lossy(&appdata_buf[..i]);
-                            let p = std::path::Path::new(&path_str);
-                            if let Some(parent) = p.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                            let _ = std::fs::write(p, EMBEDDED_DLL);
-
-                            handle = LoadLibraryW(appdata_buf.as_ptr());
-                            if !handle.is_null() {
-                                return handle;
+                            let appdata = String::from_utf16_lossy(&appdata_buf[..len as usize]);
+                            let p = std::path::PathBuf::from(appdata)
+                                .join("DLPHub")
+                                .join("WebView2Loader.dll");
+                            let h = ensure_and_load(&p);
+                            if !h.is_null() {
+                                return h;
                             }
                         }
 
-                        // 4. Fallback to %TEMP%\DLPHub\WebView2Loader.dll
-                        let temp_dir = std::env::temp_dir().join("DLPHub");
-                        let _ = std::fs::create_dir_all(&temp_dir);
-                        let temp_dll = temp_dir.join("WebView2Loader.dll");
-                        let _ = std::fs::write(&temp_dll, EMBEDDED_DLL);
-                        let wide_temp: Vec<u16> = temp_dll
-                            .as_os_str()
-                            .to_string_lossy()
-                            .encode_utf16()
-                            .chain(core::iter::once(0))
-                            .collect();
-                        LoadLibraryW(wide_temp.as_ptr())
+                        // 3. Verified fallback at %TEMP%\DLPHub\WebView2Loader.dll
+                        let temp_dll = std::env::temp_dir()
+                            .join("DLPHub")
+                            .join("WebView2Loader.dll");
+                        ensure_and_load(&temp_dll)
                     }
 
                     pub unsafe fn resolve_proc(name: &[u8]) -> *mut core::ffi::c_void {

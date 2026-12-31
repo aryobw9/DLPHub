@@ -12,17 +12,19 @@
       {
         "label": "main",
         "title": "DLPHub",
+        "create": false,
         "width": 1200,
         "height": 800,
         "minWidth": 960,
         "minHeight": 600,
         "resizable": true,
-        "devtools": true,
-        "decorations": false
+        "devtools": false,
+        "decorations": false,
+        "dragDropEnabled": false
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://deadlockpersian.com https://deadlockpersian.ir http://92.42.207.96:48100 http://92.42.207.96:48080 http://localhost:* http://127.0.0.1:*; media-src 'self' data: blob: https: http://92.42.207.96:48100 http://localhost:* http://127.0.0.1:*; connect-src 'self' https://deadlockpersian.com wss://deadlockpersian.com https://sfu.deadlockpersian.com wss://sfu.deadlockpersian.com http://92.42.207.96:48100 ws://92.42.207.96:48100 http://92.42.207.96:48080 ws://localhost:* http://localhost:* ws://127.0.0.1:* http://127.0.0.1:*; font-src 'self' data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     }
   },
   "bundle": {

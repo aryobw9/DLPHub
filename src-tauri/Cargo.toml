@@ -9,41 +9,51 @@ authors = ["aryobw9"]
 edition = "2021"
 license = "GPL-3.0-only"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
-
 [lib]
-# The `_lib` suffix may seem redundant but it is necessary
-# to make the lib name unique and wouldn't conflict with the bin name.
-# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
-# cdylib removed: windows-gnu debug linker caps DLL export ordinals at 65535
-# and Tauri debug builds export ~91k symbols ("export ordinal too large").
-# staticlib+rlib covers desktop builds; re-add cdylib only for mobile dev.
+# cdylib removed: windows-gnu debug linker caps DLL export ordinals at 65535.
 name = "dlpbooster_lib"
 crate-type = ["staticlib", "rlib"]
-test = false
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
-tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
-tokio = { version = "1", features = ["net", "sync", "time", "rt"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+tokio = { version = "1", features = ["net", "sync", "time", "rt", "macros"] }
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+ed25519-dalek = "2"
+getrandom = "0.2"
+zeroize = { version = "1", features = ["derive"] }
+url = "2"
+semver = "1"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }
 winreg = "0.55"
 dlp-core = { path = "dlp-core" }
 open = "5"
-tauri-plugin-dialog = "2"
 wintun = "0.5"
 
-# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 codegen-units = 1
 lto = true
@@ -53,4 +63,4 @@ strip = true
 
 [patch.crates-io]
 webview2-com-sys = { path = "patches/webview2-com-sys" }
-
+tauri-build = { path = "patches/tauri-build" }

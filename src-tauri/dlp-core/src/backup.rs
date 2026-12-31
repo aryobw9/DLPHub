@@ -21,8 +21,12 @@ pub fn rm_ro(dir: &std::path::Path) {
     fn walk(p: &std::path::Path) {
         if let Ok(rd) = std::fs::read_dir(p) {
             for e in rd.flatten() {
+                let Ok(ft) = e.file_type() else { continue };
                 let ep = e.path();
-                if ep.is_dir() {
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
                     walk(&ep);
                 } else {
                     clear_ro(&ep);
@@ -60,10 +64,14 @@ pub fn dir_size(dir: &Path) -> u64 {
     let mut total = 0;
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
             let p = entry.path();
-            if p.is_dir() {
+            if ft.is_dir() {
                 total += dir_size(&p);
-            } else if let Ok(m) = entry.metadata() {
+            } else if let Ok(m) = std::fs::symlink_metadata(&p) {
                 total += m.len();
             }
         }
@@ -112,18 +120,38 @@ pub fn list_backups_with_details(data_dir: &Path) -> Vec<BackupEntry> {
         .collect()
 }
 
+pub fn validate_manifest_addon_name(raw: &str) -> Option<&str> {
+    let n = raw.trim();
+    if n.is_empty() || !n.ends_with(".vpk") || n.contains(':') || n.contains('/') || n.contains('\\') || n.contains("..") {
+        return None;
+    }
+    let mut comps = Path::new(n).components();
+    matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None)).then_some(n)
+}
+
 pub fn enforce_retention(data_dir: &Path) {
     let backups = list_backups(data_dir);
-    if backups.len() > MAX_BACKUPS {
-        let main_name = get_main_backup(data_dir);
-        for old in &backups[MAX_BACKUPS..] {
-            // NEVER delete the initial main backup
-            if Some(old) == main_name.as_ref() {
-                continue;
+    if backups.len() <= MAX_BACKUPS {
+        return;
+    }
+    let main_name = get_main_backup(data_dir);
+    let mut kept = 0usize;
+    for b in &backups {
+        if Some(b) == main_name.as_ref() || kept < MAX_BACKUPS {
+            if Some(b) == main_name.as_ref() && kept >= MAX_BACKUPS {
+                // Keep main_backup by evicting the oldest non-main entry already counted.
+                if let Some(evict) = backups[..backups.iter().position(|x| x == b).unwrap_or(0)]
+                    .iter()
+                    .rev()
+                    .find(|x| Some(*x) != main_name.as_ref())
+                {
+                    rm_ro(&backups_root(data_dir).join(evict));
+                }
             }
-            let p = backups_root(data_dir).join(old);
-            rm_ro(&p);
+            kept += 1;
+            continue;
         }
+        rm_ro(&backups_root(data_dir).join(b));
     }
 }
 
@@ -142,46 +170,6 @@ pub fn list_backups(data_dir: &Path) -> Vec<String> {
     names.sort();
     names.reverse();
     names
-}
-
-/// Check if the configuration in citadel is already one of DLPHub's tiers.
-pub fn is_our_config(citadel: &Path, pkg: &Path) -> bool {
-    let tier = crate::detect::detect_tier(citadel, pkg);
-    matches!(
-        tier,
-        crate::detect::Tier::T1
-            | crate::detect::Tier::T2
-            | crate::detect::Tier::T3
-            | crate::detect::Tier::Potato
-    )
-}
-
-/// Check if the current state in citadel is byte-for-byte identical to a backup directory.
-pub fn is_identical_to_backup(citadel: &Path, backup_dir: &Path) -> bool {
-    if !backup_dir.is_dir() {
-        return false;
-    }
-    for (cit_rel, bak_rel) in [
-        ("gameinfo.gi", "gameinfo.gi"),
-        ("cfg/video.txt", "video.txt"),
-        ("cfg/autoexec.cfg", "autoexec.cfg"),
-        ("addons_manifest.txt", "addons_manifest.txt"),
-    ] {
-        let cp = citadel.join(cit_rel);
-        let bp = backup_dir.join(bak_rel);
-        match (cp.is_file(), bp.is_file()) {
-            (true, true) => {
-                if let (Ok(cb), Ok(bb)) = (std::fs::read(&cp), std::fs::read(&bp)) {
-                    if cb != bb { return false; }
-                } else {
-                    return false;
-                }
-            }
-            (false, false) => {}
-            _ => return false,
-        }
-    }
-    true
 }
 
 /// One-time cleanup for existing users: scan %APPDATA%\DLPHub\backups and
@@ -279,7 +267,9 @@ pub fn restore(citadel: &Path, data_dir: &Path, name: &str) -> Result<RestoreRep
         if vd.exists() {
             set_readonly(&vd, false).map_err(|e| e.to_string())?;
         }
-        std::fs::create_dir_all(vd.parent().unwrap()).map_err(|e| e.to_string())?;
+        if let Some(parent) = vd.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
         std::fs::copy(&vd_b, &vd).map_err(|e| e.to_string())?;
         rep.restored_video = true;
     }
@@ -289,14 +279,13 @@ pub fn restore(citadel: &Path, data_dir: &Path, name: &str) -> Result<RestoreRep
     if man.is_file() {
         let content = std::fs::read_to_string(&man).map_err(|e| e.to_string())?;
         for ln in content.lines() {
-            let n = ln.trim();
-            if n.is_empty() || n.contains('/') || n.contains('\\') || n.contains("..") || n == "." {
-                continue;
-            }
+            let Some(n) = validate_manifest_addon_name(ln) else { continue };
             let p = citadel.join("addons").join(n);
-            if p.is_file() {
-                std::fs::remove_file(&p).map_err(|e| e.to_string())?;
-                rep.removed_addons.push(n.to_string());
+            if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                if !meta.file_type().is_symlink() && meta.is_file() {
+                    std::fs::remove_file(&p).map_err(|e| e.to_string())?;
+                    rep.removed_addons.push(n.to_string());
+                }
             }
         }
         let _ = std::fs::remove_file(&man);
@@ -307,7 +296,8 @@ pub fn restore(citadel: &Path, data_dir: &Path, name: &str) -> Result<RestoreRep
     if ba.is_dir() {
         std::fs::create_dir_all(citadel.join("addons")).map_err(|e| e.to_string())?;
         for f in std::fs::read_dir(&ba).map_err(|e| e.to_string())?.flatten() {
-            if f.path().is_file() {
+            let Ok(ft) = f.file_type() else { continue };
+            if !ft.is_symlink() && ft.is_file() {
                 std::fs::copy(f.path(), citadel.join("addons").join(f.file_name()))
                     .map_err(|e| e.to_string())?;
                 rep.restored_addons += 1;
@@ -318,7 +308,9 @@ pub fn restore(citadel: &Path, data_dir: &Path, name: &str) -> Result<RestoreRep
         let target = citadel.join(dest);
         if bdir.join(source).is_file() {
             if target.exists() { set_readonly(&target, false).map_err(|e| e.to_string())?; }
-            std::fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
             std::fs::copy(bdir.join(source), &target).map_err(|e| e.to_string())?;
         } else if bdir.join("complete_v2").is_file() && target.exists() {
             set_readonly(&target, false).map_err(|e| e.to_string())?;
@@ -361,7 +353,9 @@ pub fn revert_original(citadel: &Path) -> Result<RestoreReport, String> {
         if vd.exists() {
             set_readonly(&vd, false).map_err(|e| e.to_string())?;
         }
-        std::fs::create_dir_all(vd.parent().unwrap()).map_err(|e| e.to_string())?;
+        if let Some(parent) = vd.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
         std::fs::copy(&vd_bak, &vd).map_err(|e| e.to_string())?;
         // Left writable (stock behavior)
         rep.restored_video = true;
@@ -374,19 +368,18 @@ pub fn revert_original(citadel: &Path) -> Result<RestoreReport, String> {
         let content = std::fs::read_to_string(&man).map_err(|e| e.to_string())?;
         let mut failed: Vec<String> = vec![];
         for ln in content.lines() {
-            let n = ln.trim();
-            if n.is_empty() || n.contains('/') || n.contains('\\') || n.contains("..") || n == "." {
-                continue;
-            }
+            let Some(n) = validate_manifest_addon_name(ln) else { continue };
             let p = citadel.join("addons").join(n);
-            if p.is_file() {
-                if std::fs::remove_file(&p).is_ok() {
-                    rep.removed_addons.push(n.to_string());
+            if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                if !meta.file_type().is_symlink() && meta.is_file() {
+                    if std::fs::remove_file(&p).is_ok() {
+                        rep.removed_addons.push(n.to_string());
+                    } else {
+                        failed.push(n.to_string());
+                    }
                 } else {
-                    failed.push(n.to_string());
+                    failed.push(n.to_string()); // directory or symlink must remain tracked
                 }
-            } else if p.exists() {
-                failed.push(n.to_string()); // directory or other non-file must remain tracked
             }
         }
         if failed.is_empty() {

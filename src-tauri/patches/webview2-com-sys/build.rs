@@ -37,12 +37,8 @@ mod webview2_link {
     use std::{env, path::PathBuf};
 
     pub fn output_libs(manifest_dir: PathBuf, out_dir: PathBuf) -> super::Result<PathBuf> {
-        const WEBVIEW2_LIBS: &[&str] = &[
-            "WebView2Loader.dll",
-            "WebView2Loader.dll.lib",
-            "WebView2LoaderStatic.lib",
-        ];
-        const WEBVIEW2_TARGETS: &[&str] = &["arm64", "x64", "x86"];
+        const WEBVIEW2_LIBS: &[&str] = &["WebView2Loader.dll", "WebView2Loader.dll.lib"];
+        const WEBVIEW2_TARGETS: &[&str] = &["x64"];
 
         for target in WEBVIEW2_TARGETS {
             for lib in WEBVIEW2_LIBS {
@@ -51,6 +47,9 @@ mod webview2_link {
                 let mut lib_src = manifest_dir.clone();
                 lib_src.push(target);
                 lib_src.push(lib);
+                if !lib_src.exists() {
+                    continue;
+                }
 
                 let mut lib_dest = out_dir.clone();
                 lib_dest.push(target);
@@ -59,7 +58,6 @@ mod webview2_link {
                 }
 
                 lib_dest.push(lib);
-                eprintln!("Copy from {:?} -> {:?}", lib_src, lib_dest);
                 fs::copy(lib_src.as_path(), lib_dest.as_path())?;
             }
         }

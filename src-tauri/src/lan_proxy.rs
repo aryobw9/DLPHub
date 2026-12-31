@@ -1,22 +1,18 @@
 // DLPHub Deadlock UDP Loopback Identity Proxy
-//
-// Solves the Source 2 / GNS "Bad identity" (k_EResultAccessDenied) error:
-// When running `deadlock.exe -dedicated +sv_lan 1 -insecure`, the engine only
-// accepts unauthenticated connections originating from loopback (127.0.0.1) or local subnet.
-// External clients across WAN or virtual LAN (WireGuard/PacketCraft/etc.) get rejected.
-//
-// This proxy binds to 0.0.0.0:<public_port> (default 27015), maps each client's address
-// to an isolated loopback socket (127.0.0.1:0), and forwards datagrams to 127.0.0.1:<internal_port> (default 27005).
-// The dedicated server perceives all connections as coming from 127.0.0.1, bypassing the identity check.
-// Server responses are transparently routed back to the client's real IP and port.
+// Binds 0.0.0.0:<public_port> and maps each client to an isolated loopback socket
+// so dedicated servers started with `+sv_lan 1 -insecure` see all peers on 127.0.0.1.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
-use tokio::sync::RwLock;
+use tokio::sync::{watch, RwLock};
+use tokio::task::JoinHandle;
+
+const MAX_SESSIONS: usize = 64;
+const MAX_SESSIONS_PER_IP: usize = 4;
 
 pub struct ProxyConfig {
     pub bind_ip: String,
@@ -35,12 +31,22 @@ impl Default for ProxyConfig {
 }
 
 pub struct ProxyHandle {
-    stop_flag: Arc<AtomicBool>,
+    stop_tx: watch::Sender<bool>,
+    task: Option<JoinHandle<()>>,
 }
 
 impl ProxyHandle {
-    pub fn stop(&self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
+    pub fn stop(&mut self) {
+        let _ = self.stop_tx.send(true);
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
+    }
+}
+
+impl Drop for ProxyHandle {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -60,130 +66,118 @@ pub async fn start_udp_proxy(config: ProxyConfig) -> Result<ProxyHandle, String>
             .map_err(|e| format!("Failed to bind public proxy on {bind_addr}: {e}"))?,
     );
 
-    let internal_addr: SocketAddr = format!("127.0.0.1:{}", config.internal_port)
-        .parse()
-        .map_err(|e| format!("Invalid internal target address: {e}"))?;
-
-    let stop_flag = Arc::new(AtomicBool::new(false));
+    let internal_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, config.internal_port));
+    let (stop_tx, mut stop_rx) = watch::channel(false);
     let sessions: Arc<RwLock<HashMap<SocketAddr, ClientSession>>> =
         Arc::new(RwLock::new(HashMap::new()));
 
-    let stop_for_loop = Arc::clone(&stop_flag);
     let public_sock_for_loop = Arc::clone(&public_socket);
     let sessions_for_loop = Arc::clone(&sessions);
 
-    // Main ingress listening loop
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let mut buf = vec![0u8; 65535];
         let epoch = Instant::now();
 
-        while !stop_for_loop.load(Ordering::Relaxed) {
-            // Non-blocking or timeout recv to allow graceful shutdown
-            let recv_res = tokio::time::timeout(
-                Duration::from_millis(500),
-                public_sock_for_loop.recv_from(&mut buf),
-            )
-            .await;
+        loop {
+            let recv_res = tokio::select! {
+                _ = stop_rx.changed() => break,
+                r = public_sock_for_loop.recv_from(&mut buf) => r,
+            };
 
-            match recv_res {
-                Ok(Ok((len, client_addr))) => {
-                    let now_secs = epoch.elapsed().as_secs();
+            let Ok((len, client_addr)) = recv_res else {
+                continue;
+            };
+            let now_secs = epoch.elapsed().as_secs();
 
-                    // Check if session already exists
-                    let session_opt = {
-                        let read_guard = sessions_for_loop.read().await;
-                        read_guard
-                            .get(&client_addr)
-                            .map(|s| (Arc::clone(&s.relay_socket), Arc::clone(&s.last_active)))
-                    };
+            let session_opt = {
+                let read_guard = sessions_for_loop.read().await;
+                read_guard
+                    .get(&client_addr)
+                    .map(|s| (Arc::clone(&s.relay_socket), Arc::clone(&s.last_active)))
+            };
 
-                    let relay_sock = match session_opt {
-                        Some((sock, last_act)) => {
-                            last_act.store(now_secs, Ordering::Relaxed);
-                            sock
-                        }
-                        None => {
-                            if sessions_for_loop.read().await.len() >= 64 {
-                                continue;
-                            }
-                            // Create new local loopback relay socket
-                            let local_bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
-                            match UdpSocket::bind(local_bind).await {
-                                Ok(new_sock) => {
-                                    let new_sock_arc = Arc::new(new_sock);
-                                    let last_act = Arc::new(AtomicU64::new(now_secs));
-
-                                    {
-                                        let mut write_guard = sessions_for_loop.write().await;
-                                        write_guard.insert(
-                                            client_addr,
-                                            ClientSession {
-                                                relay_socket: Arc::clone(&new_sock_arc),
-                                                last_active: Arc::clone(&last_act),
-                                            },
-                                        );
-                                    }
-
-                                    // Spawn background response relay loop for this client
-                                    let sock_for_resp = Arc::clone(&new_sock_arc);
-                                    let pub_for_resp = Arc::clone(&public_sock_for_loop);
-                                    let stop_for_resp = Arc::clone(&stop_for_loop);
-                                    let last_act_for_resp = Arc::clone(&last_act);
-                                    let sessions_for_cleanup = Arc::clone(&sessions_for_loop);
-
-                                    tokio::spawn(async move {
-                                        let mut resp_buf = vec![0u8; 65535];
-                                        while !stop_for_resp.load(Ordering::Relaxed) {
-                                            let resp_res = tokio::time::timeout(
-                                                Duration::from_secs(10),
-                                                sock_for_resp.recv_from(&mut resp_buf),
-                                            )
-                                            .await;
-
-                                            match resp_res {
-                                                Ok(Ok((rn, _))) => {
-                                                    last_act_for_resp
-                                                        .store(epoch.elapsed().as_secs(), Ordering::Relaxed);
-                                                    let _ = pub_for_resp
-                                                        .send_to(&resp_buf[..rn], client_addr)
-                                                        .await;
-                                                }
-                                                Ok(Err(_)) => break,
-                                                Err(_) => {
-                                                    // Inactivity timeout check (120s)
-                                                    let idle = epoch
-                                                        .elapsed()
-                                                        .as_secs()
-                                                        .saturating_sub(
-                                                            last_act_for_resp.load(Ordering::Relaxed),
-                                                        );
-                                                    if idle > 120 {
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        sessions_for_cleanup.write().await.remove(&client_addr);
-                                    });
-
-                                    new_sock_arc
-                                }
-                                Err(_) => continue,
-                            }
-                        }
-                    };
-
-                    // Forward client packet to Deadlock internal dedicated server
-                    let _ = relay_sock.send_to(&buf[..len], internal_addr).await;
+            let relay_sock = match session_opt {
+                Some((sock, last_act)) => {
+                    last_act.store(now_secs, Ordering::Relaxed);
+                    sock
                 }
-                Ok(Err(_)) => {}
-                Err(_) => {} // Timeout tick, check stop_flag
-            }
+                None => {
+                    let src_ip: IpAddr = client_addr.ip();
+                    let (total, per_ip) = {
+                        let guard = sessions_for_loop.read().await;
+                        let count = guard.keys().filter(|a| a.ip() == src_ip).count();
+                        (guard.len(), count)
+                    };
+                    if total >= MAX_SESSIONS || per_ip >= MAX_SESSIONS_PER_IP {
+                        continue;
+                    }
+                    let Ok(new_sock) =
+                        UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                            .await
+                    else {
+                        continue;
+                    };
+                    let new_sock_arc = Arc::new(new_sock);
+                    let last_act = Arc::new(AtomicU64::new(now_secs));
+                    let established = Arc::new(AtomicBool::new(false));
+
+                    sessions_for_loop.write().await.insert(
+                        client_addr,
+                        ClientSession {
+                            relay_socket: Arc::clone(&new_sock_arc),
+                            last_active: Arc::clone(&last_act),
+                        },
+                    );
+
+                    let sock_for_resp = Arc::clone(&new_sock_arc);
+                    let pub_for_resp = Arc::clone(&public_sock_for_loop);
+                    let mut resp_stop = stop_rx.clone();
+                    let last_act_for_resp = Arc::clone(&last_act);
+                    let est_for_resp = Arc::clone(&established);
+                    let sessions_for_cleanup = Arc::clone(&sessions_for_loop);
+
+                    tokio::spawn(async move {
+                        let mut resp_buf = vec![0u8; 65535];
+                        loop {
+                            let ttl = if est_for_resp.load(Ordering::Relaxed) { 120 } else { 10 };
+                            let resp_res = tokio::select! {
+                                _ = resp_stop.changed() => break,
+                                r = tokio::time::timeout(Duration::from_secs(ttl), sock_for_resp.recv_from(&mut resp_buf)) => r,
+                            };
+
+                            match resp_res {
+                                Ok(Ok((rn, from))) if from == internal_addr => {
+                                    est_for_resp.store(true, Ordering::Relaxed);
+                                    last_act_for_resp.store(epoch.elapsed().as_secs(), Ordering::Relaxed);
+                                    let _ = pub_for_resp.send_to(&resp_buf[..rn], client_addr).await;
+                                }
+                                Ok(Ok(_)) => {}
+                                Ok(Err(_)) | Err(_) => {
+                                    let idle = epoch
+                                        .elapsed()
+                                        .as_secs()
+                                        .saturating_sub(last_act_for_resp.load(Ordering::Relaxed));
+                                    if idle >= ttl {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        sessions_for_cleanup.write().await.remove(&client_addr);
+                    });
+
+                    new_sock_arc
+                }
+            };
+
+            let _ = relay_sock.send_to(&buf[..len], internal_addr).await;
         }
 
-        // Cleanup: clear all sessions
         sessions_for_loop.write().await.clear();
     });
 
-    Ok(ProxyHandle { stop_flag })
+    Ok(ProxyHandle {
+        stop_tx,
+        task: Some(task),
+    })
 }

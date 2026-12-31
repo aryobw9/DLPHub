@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "draw-overlay",
+  "description": "Minimal capability scoped to the streamer full-screen draw overlay windows",
+  "windows": ["ss-draw-bar", "ss-draw-canvas"],
+  "permissions": [
+    "core:default",
+    "core:event:default"
+  ]
+}

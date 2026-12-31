@@ -15,13 +15,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
-        with:
-          lfs: true
 
       - name: Setup Node.js
         uses: actions/setup-node@v5
         with:
-          node-version: 20
+          node-version: 24
           cache: 'npm'
 
       - name: Setup Rust toolchain
@@ -37,6 +35,12 @@ jobs:
       - name: Install Node dependencies
         run: npm ci
 
+      - name: Run Frontend & Voice Preflight
+        run: python scripts/dlp_preflight.py
+
+      - name: Run Voice Server Security Tests
+        run: node --test voice-server/tests/security.test.mjs
+
       - name: Run Cargo Tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --workspace
 
@@ -46,18 +50,24 @@ jobs:
         run: |
           npm run tauri build
           Copy-Item "src-tauri\target\release\dlpbooster.exe" -Destination "DLPHub.exe"
+          $hash = (Get-FileHash "DLPHub.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  DLPHub.exe" | Set-Content -Path "DLPHub.exe.sha256" -Encoding ASCII
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v5
         with:
           name: DLPHub-Portable
-          path: DLPHub.exe
+          path: |
+            DLPHub.exe
+            DLPHub.exe.sha256
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: DLPHub.exe
-          body: "Bug fixes"
+          files: |
+            DLPHub.exe
+            DLPHub.exe.sha256
+          generate_release_notes: true
           draft: false
           prerelease: false

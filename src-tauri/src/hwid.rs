@@ -1,9 +1,16 @@
 // DLPHub Deterministic Hardware ID (HWID) Fingerprinter
-// Generates a stable, privacy-preserving machine fingerprint bound to the user's physical machine.
-// Cannot be spoofed across different machines.
+// Format kept as MD5 for backward compatibility with vip_licenses.db account_devices.
+// Cached in OnceLock so registry/env lookups happen once per process.
+
+use std::sync::OnceLock;
+
+pub fn get_machine_hwid() -> String {
+    static HWID: OnceLock<String> = OnceLock::new();
+    HWID.get_or_init(compute_hwid).clone()
+}
 
 #[cfg(windows)]
-pub fn get_machine_hwid() -> String {
+fn compute_hwid() -> String {
     use winreg::enums::HKEY_LOCAL_MACHINE;
     use winreg::RegKey;
 
@@ -15,18 +22,21 @@ pub fn get_machine_hwid() -> String {
         }
     }
 
-    // Secondary Windows fallback: Immutable Motherboard / BIOS hardware identification
     if let Ok(bios) = hklm.open_subkey("HARDWARE\\DESCRIPTION\\System\\BIOS") {
         let board: String = bios.get_value("BaseBoardProduct").unwrap_or_default();
         let vendor: String = bios.get_value("BaseBoardManufacturer").unwrap_or_default();
         let bver: String = bios.get_value("BIOSVersion").unwrap_or_default();
         if !board.is_empty() || !vendor.is_empty() {
-            let salted = format!("DLPHUB-VIP-HW-{}-{}-{}", vendor.trim(), board.trim(), bver.trim());
+            let salted = format!(
+                "DLPHUB-VIP-HW-{}-{}-{}",
+                vendor.trim(),
+                board.trim(),
+                bver.trim()
+            );
             return format!("HWID-{}", dlp_core::detect::md5_hex(salted.as_bytes()));
         }
     }
 
-    // Tertiary Windows fallback: Computer identification
     let comp = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "DEFAULT-PC".to_string());
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "DEFAULT-USER".to_string());
     let salted = format!("DLPHUB-VIP-FALLBACK-{}-{}", comp, user);
@@ -34,6 +44,6 @@ pub fn get_machine_hwid() -> String {
 }
 
 #[cfg(not(windows))]
-pub fn get_machine_hwid() -> String {
+fn compute_hwid() -> String {
     "HWID-NON-WINDOWS".to_string()
 }

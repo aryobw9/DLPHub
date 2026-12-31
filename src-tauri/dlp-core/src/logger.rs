@@ -11,6 +11,8 @@ static LOGGING_PANIC: AtomicBool = AtomicBool::new(false);
 /// Log file that actually received the last successful write. Lets diag-
 /// nostics and the startup error dialog point at the fallback location.
 static ACTIVE_LOG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Serializes rotation + append across threads.
+static LOG_LOCK: Mutex<()> = Mutex::new(());
 
 /// Candidate log files in fallback order: the canonical AppData location,
 /// then `%TEMP%\DLPHub\logs`, then `<exe dir>\logs`. An unwritable AppData is
@@ -57,6 +59,7 @@ fn remember_path(path: &Path) {
 /// Append one line, rotating first. Returns `false` when the location is not
 /// writable so the caller can try the next candidate.
 fn append_line(path: &Path, line: &str) -> bool {
+    let _guard = LOG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let Some(dir) = path.parent() else {
         return false;
     };
