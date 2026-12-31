@@ -198,13 +198,15 @@
             ctx.fillStyle = `rgba(219,234,254,${flash * 0.26})`;
             ctx.fillRect(0, 0, w, h);
             ctx.globalCompositeOperation = 'lighter';
+            ctx.shadowBlur = 0;
             const seed = Math.floor(t / 3.8) + 1;
             const bx = w * (0.28 + hrand(seed, 9) * 0.48);
-            ctx.shadowColor = '#7dd3fc';
-            ctx.shadowBlur = 12;
-            ctx.strokeStyle = `rgba(240,249,255,${flash})`;
-            ctx.lineWidth = 1.8;
+            ctx.strokeStyle = `rgba(125,211,252,${flash * 0.35})`;
+            ctx.lineWidth = 4.6;
             const pts = drawJaggedBolt(ctx, bx, 0, bx + (hrand(seed, 4) - 0.5) * 44, h * 0.92, 22, seed);
+            ctx.strokeStyle = `rgba(240,249,255,${flash})`;
+            ctx.lineWidth = 1.6;
+            drawJaggedBolt(ctx, bx, 0, bx + (hrand(seed, 4) - 0.5) * 44, h * 0.92, 22, seed);
             // Secondary branch
             ctx.lineWidth = 1.0;
             ctx.strokeStyle = `rgba(186,230,253,${flash * 0.7})`;
@@ -610,13 +612,16 @@
         ctx.save();
         ctx.globalCompositeOperation = 'lighter';
         const step = Math.floor(t * 14);
-        ctx.shadowBlur = 10;
-        ctx.shadowColor = '#38bdf8';
-        ctx.strokeStyle = 'rgba(224,242,254,0.92)';
-        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = 'rgba(56,189,248,0.28)';
+        ctx.lineWidth = 4.6;
         drawJaggedBolt(ctx, 0, h * 0.52, w, h * 0.48, 22 * scale, step);
-        ctx.shadowColor = '#a78bfa';
-        ctx.strokeStyle = 'rgba(196,181,253,0.65)';
+        ctx.strokeStyle = 'rgba(224,242,254,0.92)';
+        ctx.lineWidth = 1.5;
+        drawJaggedBolt(ctx, 0, h * 0.52, w, h * 0.48, 22 * scale, step);
+        ctx.strokeStyle = 'rgba(167,139,250,0.25)';
+        ctx.lineWidth = 3.4;
+        drawJaggedBolt(ctx, 0, h * 0.45, w, h * 0.56, 28 * scale, step + 31);
+        ctx.strokeStyle = 'rgba(196,181,253,0.68)';
         ctx.lineWidth = 1.1;
         drawJaggedBolt(ctx, 0, h * 0.45, w, h * 0.56, 28 * scale, step + 31);
         ctx.restore();
@@ -657,8 +662,11 @@
           ctx.save();
           ctx.translate(w / 2, bm.y);
           ctx.rotate(bm.ang);
-          ctx.shadowColor = bm.col;
-          ctx.shadowBlur = 8;
+          ctx.globalAlpha = 0.28;
+          ctx.strokeStyle = bm.col;
+          ctx.lineWidth = 4.8;
+          ctx.beginPath(); ctx.moveTo(-w * 0.6, 0); ctx.lineTo(w * 0.6, 0); ctx.stroke();
+          ctx.globalAlpha = 1;
           ctx.strokeStyle = bm.col;
           ctx.lineWidth = 1.5;
           ctx.beginPath(); ctx.moveTo(-w * 0.6, 0); ctx.lineTo(w * 0.6, 0); ctx.stroke();
@@ -733,10 +741,11 @@
         ctx.save();
         ctx.globalCompositeOperation = 'lighter';
         const glow = 0.5 + 0.5 * Math.sin(t * 2.2);
-        ctx.shadowColor = '#f97316';
-        ctx.shadowBlur = 8 + glow * 8;
-        ctx.strokeStyle = `rgba(251,146,60,${0.45 + glow * 0.5})`;
-        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = `rgba(249,115,22,${0.18 + glow * 0.2})`;
+        ctx.lineWidth = 5.0;
+        drawJaggedBolt(ctx, 0, h * 0.72, w, h * 0.42, 24 * scale, 7);
+        ctx.strokeStyle = `rgba(251,146,60,${0.48 + glow * 0.5})`;
+        ctx.lineWidth = 1.7;
         const pts = drawJaggedBolt(ctx, 0, h * 0.72, w, h * 0.42, 24 * scale, 7);
         ctx.strokeStyle = `rgba(239,68,68,${0.38 + glow * 0.45})`;
         ctx.lineWidth = 1.2;
@@ -1029,10 +1038,21 @@
     }
   }
 
-  // ---------- Managed Canvas Lifecycle (Visibility + Off-screen Auto-Pause) ----------
+  // ---------- Managed Canvas Lifecycle (30 FPS Cap + ResizeObserver + Explicit Scan) ----------
   const activeCanvases = new Set();
   const visibleCanvases = new Set();
+  const canvasSizes = new WeakMap();
   let rafId = 0;
+  let lastDrawAt = 0;
+
+  const isPaused = () =>
+    document.hidden ||
+    document.documentElement?.dataset.motionPaused === '1' ||
+    document.body?.classList.contains('app-unfocused');
+
+  const isReduced = () =>
+    document.documentElement?.dataset.motion === 'reduced' ||
+    Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
 
   const io = (typeof IntersectionObserver !== 'undefined')
     ? new IntersectionObserver((entries) => {
@@ -1044,9 +1064,24 @@
     }, { threshold: 0.01 })
     : null;
 
+  const ro = (typeof ResizeObserver !== 'undefined')
+    ? new ResizeObserver((entries) => {
+      for (const e of entries) {
+        const cr = e.contentRect;
+        canvasSizes.set(e.target, { w: cr.width, h: cr.height });
+      }
+    })
+    : null;
+
   function registerCanvas(el) {
     if (!el || activeCanvases.has(el)) return;
     activeCanvases.add(el);
+    if (ro) {
+      ro.observe(el);
+      if (el.clientWidth > 1 && el.clientHeight > 1) {
+        canvasSizes.set(el, { w: el.clientWidth, h: el.clientHeight });
+      }
+    }
     if (io) io.observe(el);
     else visibleCanvases.add(el);
     ensureLoop();
@@ -1060,8 +1095,13 @@
 
   function tick(now) {
     rafId = 0;
-    const paused = document.hidden || document.body?.classList.contains('app-unfocused');
-    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const paused = isPaused();
+    const reduced = isReduced();
+    if (!paused && !reduced && now - lastDrawAt < 33) {
+      if (visibleCanvases.size > 0) rafId = requestAnimationFrame(tick);
+      return;
+    }
+    lastDrawAt = now;
     const t = reduced ? 1.25 : now * 0.001;
     const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
 
@@ -1070,13 +1110,20 @@
         activeCanvases.delete(cv);
         visibleCanvases.delete(cv);
         if (io) io.unobserve(cv);
+        if (ro) ro.unobserve(cv);
         continue;
       }
       if (paused || !visibleCanvases.has(cv)) continue;
-      const rect = cv.getBoundingClientRect();
-      if (rect.width < 2 || rect.height < 2) continue;
-      const cw = Math.round(rect.width * dpr);
-      const ch = Math.round(rect.height * dpr);
+      let sz = canvasSizes.get(cv);
+      if (!sz || sz.w < 2 || sz.h < 2) {
+        const w = cv.clientWidth;
+        const h = cv.clientHeight;
+        if (w < 2 || h < 2) continue;
+        sz = { w, h };
+        canvasSizes.set(cv, sz);
+      }
+      const cw = Math.round(sz.w * dpr);
+      const ch = Math.round(sz.h * dpr);
       if (cv.width !== cw || cv.height !== ch) {
         cv.width = cw;
         cv.height = ch;
@@ -1084,7 +1131,7 @@
       const ctx = cv.getContext('2d');
       if (!ctx) continue;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      renderEffect(ctx, cv.dataset.fx, rect.width, rect.height, t, cv.dataset.fxCompact === '1');
+      renderEffect(ctx, cv.dataset.fx, sz.w, sz.h, t, cv.dataset.fxCompact === '1');
     }
 
     if (visibleCanvases.size > 0 && !paused && !reduced) {
@@ -1093,29 +1140,19 @@
   }
 
   function ensureLoop() {
-    const paused = document.hidden || document.body?.classList.contains('app-unfocused');
-    if (!rafId && visibleCanvases.size > 0 && !paused) {
+    if (!rafId && visibleCanvases.size > 0 && !isPaused()) {
       rafId = requestAnimationFrame(tick);
     }
   }
 
-  if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
-    const startObserver = () => {
-      if (!document.body) return;
-      scanRoot(document.body);
-      const mo = new MutationObserver((muts) => {
-        for (const m of muts) {
-          for (const node of m.addedNodes) {
-            if (node.nodeType === 1) scanRoot(node);
-          }
-        }
-      });
-      mo.observe(document.body, { childList: true, subtree: true });
+  if (typeof document !== 'undefined') {
+    const start = () => {
+      if (document.body) scanRoot(document.body);
       document.addEventListener('visibilitychange', () => { if (!document.hidden) setTimeout(ensureLoop, 0); });
       window.addEventListener('focus', () => setTimeout(ensureLoop, 0));
     };
-    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', startObserver);
-    else startObserver();
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
+    else start();
   }
 
   window.DLP_BANNER_FX = {
@@ -1124,5 +1161,7 @@
     getPreset: (id) => PRESET_MAP.get(String(id || '')) || null,
     hasEffect: (id) => EFFECT_SET.has(String(id || '')),
     buildFxHtml,
+    scan: scanRoot,
+    ensureLoop,
   };
 })();

@@ -2021,17 +2021,6 @@ server.maxConnections = 500;
 const tempRoomAccess = new Map(); // chId -> 'everyone' | 'friends'
 const tempRoomBans = new Map(); // chId -> Set<uid>
 
-const AUTO_LOBBY_GROUPS = [
-  { key: 'std', re: /^Lobby (\d+)$/i, name: (n) => `Lobby ${n}`, baseCount: 3, maxUsers: 12, sortBase: 150, sortStep: 1 },
-  { key: 'high_n', re: /^High Rank (\d+)$/i, name: (n) => `High Rank ${n}`, baseCount: 1, maxUsers: 0, sortBase: 290, sortStep: 0.1 },
-  { key: 'high_t', re: /^High Rank (\d+) \(Try Hard\)$/i, name: (n) => `High Rank ${n} (Try Hard)`, baseCount: 1, maxUsers: 2, sortBase: 310, sortStep: 0.1 },
-  { key: 'mid_n', re: /^Mid Rank (\d+)$/i, name: (n) => `Mid Rank ${n}`, baseCount: 1, maxUsers: 0, sortBase: 340, sortStep: 0.1 },
-  { key: 'mid_t', re: /^Mid Rank (\d+) \(Try Hard\)$/i, name: (n) => `Mid Rank ${n} (Try Hard)`, baseCount: 1, maxUsers: 2, sortBase: 360, sortStep: 0.1 },
-  { key: 'low_n', re: /^Low Rank (\d+)$/i, name: (n) => `Low Rank ${n}`, baseCount: 1, maxUsers: 0, sortBase: 390, sortStep: 0.1 },
-  { key: 'low_t', re: /^Low Rank (\d+) \(Try Hard\)$/i, name: (n) => `Low Rank ${n} (Try Hard)`, baseCount: 1, maxUsers: 2, sortBase: 410, sortStep: 0.1 },
-  { key: 'other', re: /^•°• Voice (\d+) •°•$/, name: (n) => `•°• Voice ${n} •°•`, baseCount: 3, maxUsers: 0, sortBase: 460, sortStep: 1 },
-];
-
 function autoExpandDividerStyle(rawStyle, nextNum) {
   const s = String(rawStyle || '').trim();
   if (!s) return '';
@@ -2124,40 +2113,6 @@ function reconcileAutoLobbies() {
         const tail = matches.pop();
         store.deleteChannel(tail.ch.id);
         changed = true;
-      }
-    }
-
-    // 2. Legacy default groups (main server only, skipping channels handled above)
-    if (srvId === 'main') {
-      for (const g of AUTO_LOBBY_GROUPS) {
-        const matches = [];
-        for (const ch of all) {
-          if (ch.kind !== 'voice' || ch.is_temp || ch.is_temp_generator || handledIds.has(ch.id)) continue;
-          const m = g.re.exec(String(ch.name || '').trim());
-          if (m) matches.push({ ch, num: Number(m[1]) });
-        }
-        matches.sort((a, b) => a.num - b.num);
-        if (matches.length === 0) continue;
-        if (matches.every((x) => occ(x.ch.id) > 0)) {
-          const last = matches[matches.length - 1];
-          const nextNum = last.num + 1;
-          if (nextNum <= 25) {
-            store.createAutoExpandChannel(last.ch.id, {
-              name: g.name(nextNum),
-              divider_style: autoExpandDividerStyle(last.ch.divider_style, nextNum),
-            });
-            changed = true;
-          }
-        }
-        while (
-          matches.length > g.baseCount &&
-          occ(matches[matches.length - 1].ch.id) === 0 &&
-          occ(matches[matches.length - 2].ch.id) === 0
-        ) {
-          const tail = matches.pop();
-          store.deleteChannel(tail.ch.id);
-          changed = true;
-        }
       }
     }
 

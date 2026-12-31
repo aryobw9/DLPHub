@@ -398,12 +398,11 @@
   }
 
   function syncGraphicsControlsFromState() {
-    // Levels
+    // Levels (Level 3 PotatoLock is Coming Soon)
+    if (gfxState.activeLevel > 2) gfxState.activeLevel = 2;
     document.querySelectorAll('#gfx-levels .lvl-card[data-lvl]').forEach((card) => {
       card.classList.toggle('active', Number(card.dataset.lvl) === gfxState.activeLevel);
     });
-    const heroChk = $('sw-hero-potato');
-    if (heroChk) heroChk.checked = !!gfxState.heroPotato;
 
     // FOV
     const fovSl = $('fov-sl');
@@ -427,14 +426,6 @@
       arSl.disabled = !gfxState.aspectRatioEnabled;
     }
     if (arMsg) arMsg.classList.toggle('hidden', !!gfxState.aspectRatioEnabled);
-
-    // Mod switches
-    document.querySelectorAll('#pane-graphic .divide-y .sw').forEach((sw) => {
-      const mod = sw.dataset.mod;
-      if (mod === 'better_breakables') sw.classList.toggle('on', !!gfxState.betterBreakables);
-      else if (mod === 'higher_brightness') sw.classList.toggle('on', !!gfxState.higherBrightness);
-      else if (mod === 'reduce_clutter') sw.classList.toggle('on', !!gfxState.reduceClutter);
-    });
 
     // FPS strip
     document.querySelectorAll('#fps-group .fps-pill[data-fps]').forEach((pill) => {
@@ -653,10 +644,10 @@
         fps_limit: String(gfxState.fpsLimit || 'DEFAULT'),
         cloth_sim_stop: false,
         ragdoll_fade: false,
-        better_breakables: !!gfxState.betterBreakables,
-        higher_brightness: !!gfxState.higherBrightness,
-        reduce_clutter: !!gfxState.reduceClutter,
-        hero_potato: !!gfxState.heroPotato,
+        better_breakables: false,
+        higher_brightness: false,
+        reduce_clutter: false,
+        hero_potato: false,
         deadlock_path: gamePath,
       };
 
@@ -672,10 +663,10 @@
         fov: Number(gfxState.fov) || 90,
         aspect_ratio: String(gfxState.aspectRatio || '2.15'),
         aspect_ratio_enabled: !!gfxState.aspectRatioEnabled,
-        better_breakables: !!gfxState.betterBreakables,
-        higher_brightness: !!gfxState.higherBrightness,
-        reduce_clutter: !!gfxState.reduceClutter,
-        hero_potato: !!gfxState.heroPotato,
+        better_breakables: false,
+        higher_brightness: false,
+        reduce_clutter: false,
+        hero_potato: false,
         fps_max: gfxState.fpsLimit === 'DEFAULT' ? -1 : parseInt(gfxState.fpsLimit, 10),
       });
     } catch (err) {
@@ -796,7 +787,7 @@
           <span class="strong-xs">${esc(c.label || c.id)}</span>
           <span class="mono-xs muted-xs tabular">${n}</span>
         </div>
-        <div class="prog-track sm"><div class="prog-fill" style="width:${pct}%"></div></div>
+        <div class="prog-track sm"><div class="prog-fill" style="transform:scaleX(${(pct / 100).toFixed(4)})"></div></div>
       `;
       container.appendChild(row);
     }
@@ -950,25 +941,13 @@
   }
 
   function bindGraphicsDomain() {
-    // Assign data-mod attributes to the 3 Visual & HUD Mod switches in order
-    const modKeys = ['better_breakables', 'higher_brightness', 'reduce_clutter'];
-    const modSwitches = document.querySelectorAll('#pane-graphic .divide-y .sw');
-    modSwitches.forEach((sw, idx) => {
-      if (modKeys[idx]) sw.dataset.mod = modKeys[idx];
-      sw.addEventListener('click', () => {
-        const next = !sw.classList.contains('on');
-        sw.classList.toggle('on', next);
-        if (sw.dataset.mod === 'better_breakables') gfxState.betterBreakables = next;
-        else if (sw.dataset.mod === 'higher_brightness') gfxState.higherBrightness = next;
-        else if (sw.dataset.mod === 'reduce_clutter') gfxState.reduceClutter = next;
-      });
-    });
-
-    // Level cards (1-3)
+    // Level cards (1-2 active; Level 3 PotatoLock is Coming Soon)
     const lvlCards = Array.from(document.querySelectorAll('#gfx-levels .lvl-card[data-lvl]'));
     lvlCards.forEach((card) => {
+      const lvl = Number(card.dataset.lvl) || 2;
+      if (lvl >= 3 || card.disabled) return;
       const pick = () => {
-        gfxState.activeLevel = Number(card.dataset.lvl) || 2;
+        gfxState.activeLevel = lvl;
         syncGraphicsControlsFromState();
       };
       card.addEventListener('click', pick);
@@ -979,20 +958,6 @@
         }
       });
     });
-
-    // Hero potato checkbox (bound without inline onclick so strict CSP passes)
-    const heroLbl = $('lbl-hero-potato');
-    if (heroLbl) heroLbl.addEventListener('click', (e) => e.stopPropagation());
-    const heroChk = $('sw-hero-potato');
-    if (heroChk) {
-      heroChk.addEventListener('change', () => {
-        gfxState.heroPotato = !!heroChk.checked;
-        if (gfxState.heroPotato && gfxState.activeLevel < 3) {
-          gfxState.activeLevel = 3;
-          syncGraphicsControlsFromState();
-        }
-      });
-    }
 
     // Preset select
     const presetSel = $('perf-preset-select');
@@ -1259,7 +1224,7 @@
     const clamped = clamp(Math.round(pct || 0), 0, 100);
     if (lbl && label) lbl.textContent = label;
     if (pctEl) pctEl.textContent = `${clamped}%`;
-    if (fill) fill.style.width = `${clamped}%`;
+    if (fill) fill.style.transform = `scaleX(${(clamped / 100).toFixed(4)})`;
   }
 
   function promptRestartAsAdmin(message) {

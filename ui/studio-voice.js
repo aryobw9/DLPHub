@@ -1021,8 +1021,9 @@
       return `<span class="ta-inner-fx ta-${esc(anim)}">${esc(raw)}</span>`;
     }
     if (!PER_CHAR_ANIMS.has(anim) || hasRtl(raw)) return esc(raw);
-    return Array.from(raw).map((ch, i) => (
-      `<span class="ta-ch" style="--ci:${i}">${ch === ' ' ? '&nbsp;' : esc(ch)}</span>`
+    const chars = Array.from(raw);
+    return chars.map((ch, i) => (
+      `<span class="ta-ch" style="--ci:${i};--cc:${chars.length}">${ch === ' ' ? '&nbsp;' : esc(ch)}</span>`
     )).join('');
   }
 
@@ -1938,7 +1939,10 @@
 
   function patchPresenceInTree(uid, pres) {
     const oc = $('online-count');
-    if (oc) oc.textContent = onlineRatioLabel();
+    if (oc) {
+      const nextRatio = onlineRatioLabel();
+      if (oc.textContent !== nextRatio) oc.textContent = nextRatio;
+    }
     const row = findUserRowEl(uid);
     if (!row) return;
     const p = pres || st.online.get(uid);
@@ -1962,7 +1966,10 @@
 
   function patchAllPresenceInTree() {
     const oc = $('online-count');
-    if (oc) oc.textContent = onlineRatioLabel();
+    if (oc) {
+      const nextRatio = onlineRatioLabel();
+      if (oc.textContent !== nextRatio) oc.textContent = nextRatio;
+    }
     const tree = $('channel-tree');
     if (!tree) return;
     tree.querySelectorAll('.u-row').forEach((row) => {
@@ -1974,13 +1981,24 @@
 
   function renderTree() {
     const oc = $('online-count');
-    if (oc) oc.textContent = onlineRatioLabel();
+    if (oc) {
+      const nextRatio = onlineRatioLabel();
+      if (oc.textContent !== nextRatio) oc.textContent = nextRatio;
+    }
     const tree = $('channel-tree');
     if (!tree) return;
 
     const ordered = [...st.channels].sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
     const canManage = Boolean(myPerms().manageChannels);
     const canMoveUsers = Boolean(myPerms().moveUsers || myPerms().move || myPerms().owner || myPerms().admin);
+    // Pre-group online users by channel_id once (O(C + U) instead of O(C * U))
+    const membersByCh = new Map();
+    for (const p of st.online.values()) {
+      const cid = p.channel_id;
+      let arr = membersByCh.get(cid);
+      if (!arr) { arr = []; membersByCh.set(cid, arr); }
+      arr.push(p);
+    }
     let currentDivId = null;
     let catIdx = 0;
     let html = '';
@@ -2024,7 +2042,7 @@
 
       const isJoined = st.joinedChannelId === ch.id;
       const isSelected = st.selectedItems.has(`ch:${ch.id}`) || st.selectedChannelId === ch.id;
-      const members = [...st.online.values()].filter((p) => p.channel_id === ch.id);
+      const members = membersByCh.get(ch.id) || [];
       const ic = String(ch.id) === '9'
         ? `${SVG.speaker}${SVG.hash}`
         : (ch.kind === 'voice' ? SVG.speaker : ch.kind === 'text' ? SVG.hash : SVG.info);
@@ -3092,6 +3110,7 @@
     if (!card || !u) return;
     st.hoverTargetUid = uid;
     card.innerHTML = buildHoverCardHtml(u, { interactive: !u.is_bot });
+    window.DLP_BANNER_FX?.scan?.(card);
     card.classList.remove('hidden');
 
     const cw = 344;
@@ -5921,8 +5940,16 @@
     el.oncontextmenu = (e) => {
       if (!msg) return;
       e.preventDefault();
+      e.stopPropagation();
       const chPins = new Set((st.pins.get(st.activeChatTab) || []).map((p) => p.message_id));
+      const selected = String(window.getSelection?.()?.toString() || '');
+      const textToCopy = selected || String(msg.content || '');
       const items = [
+        ...(textToCopy ? [{
+          label: 'Copy Text',
+          icon: UI_SVG.copy,
+          onClick: () => navigator.clipboard?.writeText(textToCopy).then(() => toast('Copied text.')).catch(() => {}),
+        }] : []),
         { label: 'Quick React', icon: UI_SVG.react, onClick: () => openReactPicker(e.clientX, e.clientY, msg.id) },
         { label: chPins.has(msg.id) ? 'Unpin Message' : 'Pin Message', icon: SVG.pin, onClick: () => send({ type: 'chat:pin', channel_id: st.activeChatTab, message_id: msg.id }) },
       ];
@@ -6096,9 +6123,10 @@
     renderTopChannelBanner();
     feed.scrollTop = feed.scrollHeight;
 
+    const msgById = new Map();
+    for (const x of list) msgById.set(String(x.id), x);
     feed.querySelectorAll('.chat-msg').forEach((el) => {
-      const msg = list.find((x) => x.id === el.dataset.msgId);
-      wireMessageElement(el, msg);
+      wireMessageElement(el, msgById.get(el.dataset.msgId));
     });
   }
 
@@ -6189,9 +6217,9 @@
     if (btn) btn.textContent = 'Begin Test';
     $('test-led')?.classList.remove('on');
     const fill = $('vad-live-fill');
-    if (fill) { fill.style.width = '0%'; fill.classList.remove('hot'); }
+    if (fill) { fill.style.transform = 'scaleX(0)'; fill.classList.remove('hot'); }
     const pk = $('vad-peak-hold');
-    if (pk) { pk.style.left = '0%'; pk.style.opacity = '0'; }
+    if (pk) { pk.style.transform = 'translate3d(0, 0, 0)'; pk.style.opacity = '0'; }
   }
 
   function renderAudioDeviceSelects(inputs, outputs) {
@@ -6717,6 +6745,7 @@
           + `<span class="fx-card-meta"><span class="fx-card-name">${esc(fx.label)}</span>${badge}</span>`
           + `</button>`;
       }).join('');
+      window.DLP_BANNER_FX?.scan?.(fxGrid);
       fxGrid.querySelectorAll('[data-pick-fx]').forEach((b) => {
         b.onclick = () => {
           if (!st.profileDraft) return;
@@ -6898,6 +6927,7 @@
     const d = st.profileDraft;
     if (!box || !d) return;
     box.innerHTML = buildHoverCardHtml(d, { interactive: false });
+    window.DLP_BANNER_FX?.scan?.(box);
     if ($('prof-av-lg')) {
       $('prof-av-lg').classList.toggle('is-hero-av', isHeroAv(d));
       $('prof-av-lg').innerHTML = `${avatarInnerHtml(d)}<span class="verified-badge">${UI_SVG.check}</span>`;
@@ -10255,7 +10285,14 @@
             }
             renderSelfBar();
             renderTree();
-            renderMessages();
+            const curList = st.messages.get(st.activeChatTab) || [];
+            if (curList.some((m) => m.sender_uid === msg.user.uid)) {
+              const feed = $('chat-feed');
+              const prevTop = feed ? feed.scrollTop : 0;
+              const atBottom = feed ? (feed.scrollHeight - feed.scrollTop - feed.clientHeight < 24) : true;
+              renderMessages();
+              if (feed && !atBottom) feed.scrollTop = prevTop;
+            }
             if (!$('srv-mgmt-modal')?.classList.contains('hidden')) renderSmMembers();
           }
           break;
@@ -10361,7 +10398,6 @@
           localStorage.setItem(LAST_VOICE_KEY, msg.channel_id);
           if (msg.topology) {
             st.topology = { ...st.topology, ...msg.topology };
-            st.voiceEngine?.setTopology(msg.topology);
           }
           // Close any previous voice channel tab (keep its local client-side history cached on disk!)
           for (const oldId of st.openTabs.filter((id) => id !== msg.channel_id && isVoiceChannel(id))) {
@@ -12948,6 +12984,18 @@
         openTextInputCtx(e, textEl);
         return;
       }
+      const selected = String(window.getSelection?.()?.toString() || '');
+      if (selected) {
+        e.preventDefault();
+        openCtxMenu(e.clientX, e.clientY, [
+          {
+            label: 'Copy Text',
+            icon: UI_SVG.copy,
+            onClick: () => navigator.clipboard?.writeText(selected).then(() => toast('Copied text.')).catch(() => {}),
+          },
+        ]);
+        return;
+      }
       e.preventDefault();
     });
 
@@ -13032,11 +13080,12 @@
       st.voiceEngine = new window.DlpVoiceEngine({
         workletUrl: './dsp-worklet.js',
         sendSignal: send,
-        onDevicesChanged: ({ inputs, outputs, inputDeviceId, outputDeviceId, inputLost, outputLost }) => {
+        onDevicesChanged: ({ inputs, outputs, inputDeviceId, outputDeviceId, inputLost, outputLost, inputRestored, outputRestored }) => {
           st.audio.inputDeviceId = inputDeviceId || '';
           st.audio.outputDeviceId = outputDeviceId || '';
           renderAudioDeviceSelects(inputs, outputs);
-          if (inputLost) toast('Microphone disconnected — switched to Default Microphone.');
+          if (inputRestored || outputRestored) toast('Audio device reconnected — switched back automatically.');
+          else if (inputLost) toast('Microphone disconnected — switched to Default Microphone.');
           else if (outputLost) toast('Output device disconnected — switched to Default Speakers.');
         },
         onSpeakingChange: (speaking) => send({ type: 'voice:state', speaking }),
@@ -13112,13 +13161,15 @@
         onMeter: (db, hot, peakDb) => {
           const fill = $('vad-live-fill');
           if (fill) {
-            fill.style.width = `${Math.max(0, Math.min(100, ((db + 60) / 60) * 100))}%`;
+            const ratio = Math.max(0, Math.min(1, (db + 60) / 60));
+            fill.style.transform = `scaleX(${ratio.toFixed(4)})`;
             fill.classList.toggle('hot', Boolean(hot));
           }
           const pk = $('vad-peak-hold');
           if (pk && typeof peakDb === 'number') {
-            const pct = Math.max(0, Math.min(100, ((peakDb + 60) / 60) * 100));
-            pk.style.left = `${pct}%`;
+            const ratio = Math.max(0, Math.min(1, (peakDb + 60) / 60));
+            const trackW = pk.parentElement?.clientWidth || 0;
+            pk.style.transform = `translate3d(${(ratio * trackW).toFixed(1)}px, 0, 0)`;
             pk.style.opacity = peakDb > -58 ? '1' : '0';
           }
           $('test-led')?.classList.toggle('on', Boolean(hot));

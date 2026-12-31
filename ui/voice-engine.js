@@ -357,6 +357,14 @@
       this.onDevicesChanged = opts.onDevicesChanged || (() => {});
       this._audioSinkEl = null;
       this._lastPlaybackCheckAt = 0;
+      this._lastAudioCtxTime = null;
+      this._lastAutoRecoverAt = 0;
+      this._preferredInputId = '';
+      this._preferredInputLabel = '';
+      this._preferredOutputId = '';
+      this._preferredOutputLabel = '';
+      this._lastDefaultInputLabel = '';
+      this._lastDefaultOutputLabel = '';
       this._deviceChangeTimer = null;
       this._onDeviceChange = () => this._handleDeviceChange();
       if (navigator.mediaDevices?.addEventListener) {
@@ -571,7 +579,14 @@
     }
 
     setIceServers(servers) {
-      if (Array.isArray(servers) && servers.length) this.iceServers = servers;
+      if (Array.isArray(servers) && servers.length) {
+        this.iceServers = servers;
+        for (const peer of this.peers.values()) {
+          if (peer.pc && typeof peer.pc.setConfiguration === 'function') {
+            try { peer.pc.setConfiguration({ iceServers: this.iceServers }); } catch {}
+          }
+        }
+      }
     }
 
     _getLatencyHint() {
@@ -625,6 +640,28 @@
       const prevProfile = this._lastCaptureProfile;
 
       Object.assign(this.settings, patch);
+
+      // Remember explicit user device choices so we can auto-restore when a flaky headset reconnects.
+      if (Object.prototype.hasOwnProperty.call(patch, 'inputDeviceId')) {
+        this._preferredInputId = this.settings.inputDeviceId || '';
+        this._preferredInputLabel = '';
+        if (this._preferredInputId) {
+          this.listDevices().then(({ inputs }) => {
+            const match = inputs.find((d) => d.deviceId === this._preferredInputId);
+            if (match?.label) this._preferredInputLabel = match.label;
+          }).catch(() => {});
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(patch, 'outputDeviceId')) {
+        this._preferredOutputId = this.settings.outputDeviceId || '';
+        this._preferredOutputLabel = '';
+        if (this._preferredOutputId) {
+          this.listDevices().then(({ outputs }) => {
+            const match = outputs.find((d) => d.deviceId === this._preferredOutputId);
+            if (match?.label) this._preferredOutputLabel = match.label;
+          }).catch(() => {});
+        }
+      }
 
       // Keep nsEngine and legacy noiseSuppression boolean synchronized
       if (Object.prototype.hasOwnProperty.call(patch, 'nsEngine')) {
@@ -838,6 +875,18 @@
       return el;
     }
 
+    async _isAudioCtxStalled() {
+      const ctx = this.audioCtx;
+      if (!ctx) return false;
+      if (ctx.state === 'closed' || ctx.state === 'interrupted') return true;
+      if (ctx.state === 'suspended') {
+        try { await ctx.resume(); } catch { return true; }
+      }
+      const t0 = ctx.currentTime;
+      await new Promise((r) => setTimeout(r, 120));
+      return this.audioCtx === ctx && ctx.currentTime === t0;
+    }
+
     _handleDeviceChange() {
       if (this._deviceChangeTimer) clearTimeout(this._deviceChangeTimer);
       this._deviceChangeTimer = setTimeout(async () => {
@@ -846,26 +895,90 @@
           const { inputs, outputs } = await this.listDevices();
           let inputLost = false;
           let outputLost = false;
-          if (this.settings.inputDeviceId && !inputs.some((d) => d.deviceId === this.settings.inputDeviceId)) {
-            this.settings.inputDeviceId = '';
-            inputLost = true;
-          }
-          if (this.settings.outputDeviceId && !outputs.some((d) => d.deviceId === this.settings.outputDeviceId)) {
-            this.settings.outputDeviceId = '';
-            outputLost = true;
-          }
-          const micDead = Boolean(
-            this.rawMicStream && !this.rawMicStream.getAudioTracks().some((t) => t.readyState === 'live')
-          );
-          if ((this.inVoice || this.testing || this.whispering) && (inputLost || micDead || !this.rawMicStream)) {
-            this._reacquireMic(false).catch(() => {});
-          }
-          if (this.inVoice || outputLost) {
-            await this._applyOutputDevice();
-            if (this.audioCtx && this.audioCtx.state === 'suspended') {
-              this.audioCtx.resume().catch(() => {});
+          let inputRestored = false;
+          let outputRestored = false;
+
+          // Track OS default device swaps (e.g. USB headset unplugged/replugged while using System Default).
+          const curDefIn = inputs.find((d) => d.deviceId === 'default')?.label || '';
+          const curDefOut = outputs.find((d) => d.deviceId === 'default')?.label || '';
+          const defaultInputChanged = Boolean(this._lastDefaultInputLabel && curDefIn && curDefIn !== this._lastDefaultInputLabel);
+          const defaultOutputChanged = Boolean(this._lastDefaultOutputLabel && curDefOut && curDefOut !== this._lastDefaultOutputLabel);
+          if (curDefIn) this._lastDefaultInputLabel = curDefIn;
+          if (curDefOut) this._lastDefaultOutputLabel = curDefOut;
+
+          // Auto-restore preferred input if it reappeared (match by deviceId or label after USB re-enumeration).
+          if (!this.settings.inputDeviceId && (this._preferredInputId || this._preferredInputLabel)) {
+            const restored = inputs.find((d) =>
+              (this._preferredInputId && d.deviceId === this._preferredInputId) ||
+              (this._preferredInputLabel && d.label === this._preferredInputLabel)
+            );
+            if (restored) {
+              this.settings.inputDeviceId = restored.deviceId;
+              this._preferredInputId = restored.deviceId;
+              if (restored.label) this._preferredInputLabel = restored.label;
+              inputRestored = true;
+            }
+          } else if (this.settings.inputDeviceId) {
+            const existing = inputs.find((d) => d.deviceId === this.settings.inputDeviceId);
+            if (!existing) {
+              // Keep _preferredInputId/_preferredInputLabel intact so we restore on reconnect.
+              this.settings.inputDeviceId = '';
+              inputLost = true;
+            } else if (existing.label && !this._preferredInputLabel) {
+              this._preferredInputLabel = existing.label;
             }
           }
+
+          // Auto-restore preferred output if it reappeared.
+          if (!this.settings.outputDeviceId && (this._preferredOutputId || this._preferredOutputLabel)) {
+            const restored = outputs.find((d) =>
+              (this._preferredOutputId && d.deviceId === this._preferredOutputId) ||
+              (this._preferredOutputLabel && d.label === this._preferredOutputLabel)
+            );
+            if (restored) {
+              this.settings.outputDeviceId = restored.deviceId;
+              this._preferredOutputId = restored.deviceId;
+              if (restored.label) this._preferredOutputLabel = restored.label;
+              outputRestored = true;
+            }
+          } else if (this.settings.outputDeviceId) {
+            const existing = outputs.find((d) => d.deviceId === this.settings.outputDeviceId);
+            if (!existing) {
+              this.settings.outputDeviceId = '';
+              outputLost = true;
+            } else if (existing.label && !this._preferredOutputLabel) {
+              this._preferredOutputLabel = existing.label;
+            }
+          }
+
+          const activeTracks = this.rawMicStream?.getAudioTracks?.() || [];
+          const micDead = Boolean(
+            this.rawMicStream && !activeTracks.some((t) => t.readyState === 'live' && !t.muted)
+          );
+          const ctxStalled = await this._isAudioCtxStalled();
+          const outputNeedsRebuild = outputLost || outputRestored || defaultOutputChanged || ctxStalled;
+          const inputNeedsRebuild = inputLost || inputRestored || defaultInputChanged || micDead || !this.rawMicStream;
+
+          if (this.inVoice || this.testing || this.whispering) {
+            if (outputNeedsRebuild) {
+              // Recreate AudioContext so Chromium rebinds to the live WASAPI endpoint instead of staying frozen.
+              await this._reacquireMic(true).catch(() => {});
+              await this._applyOutputDevice();
+            } else if (inputNeedsRebuild) {
+              await this._reacquireMic(false).catch(() => {});
+            } else {
+              await this._applyOutputDevice();
+            }
+          } else if (this.audioCtx && outputNeedsRebuild) {
+            // Not in voice: close stale AudioContext so the next sound cue / join starts clean.
+            try { this.outputLimiter?.disconnect(); } catch {}
+            this.outputLimiter = null;
+            this._outputLimiterCtx = null;
+            try { await this.audioCtx.close(); } catch {}
+            this.audioCtx = null;
+            this._lastAudioCtxTime = null;
+          }
+
           this.onDevicesChanged({
             inputs,
             outputs,
@@ -873,9 +986,11 @@
             outputDeviceId: this.settings.outputDeviceId,
             inputLost,
             outputLost,
+            inputRestored,
+            outputRestored,
           });
         } catch {}
-      }, 400);
+      }, 500);
     }
 
     async _attachRemoteAudioPeer(uid, stream, { pc = null, sfu = false } = {}) {
@@ -897,9 +1012,19 @@
           ignoreOffer: false,
           iceRestartTimer: null,
           iceCheckTimer: null,
+          _attachSeq: 0,
         };
         this.peers.set(uid, peer);
       } else {
+        // Close legacy P2P connection when upgrading an existing peer to SFU
+        if (sfu && !peer.sfu && peer.pc) {
+          if (peer.iceRestartTimer) { clearTimeout(peer.iceRestartTimer); peer.iceRestartTimer = null; }
+          if (peer.iceCheckTimer) { clearTimeout(peer.iceCheckTimer); peer.iceCheckTimer = null; }
+          try { peer.pc.close(); } catch {}
+          peer.pc = null;
+        } else if (pc && !peer.pc) {
+          peer.pc = pc;
+        }
         peer.sfu = sfu;
         if (peer.sourceNode) { try { peer.sourceNode.disconnect(); } catch {} peer.sourceNode = null; }
         if (peer.analyser) { try { peer.analyser.disconnect(); } catch {} peer.analyser = null; }
@@ -911,6 +1036,7 @@
           peer.audioEl = null;
         }
       }
+      const seq = (peer._attachSeq = (peer._attachSeq || 0) + 1);
       peer.remoteStream = stream;
       const audioEl = new Audio();
       audioEl.autoplay = true;
@@ -922,9 +1048,21 @@
       if (typeof audioEl.setSinkId === 'function') {
         try { await audioEl.setSinkId(this.settings.outputDeviceId || ''); } catch {}
       }
+      if (this.peers.get(uid) !== peer || peer._attachSeq !== seq) {
+        try { audioEl.pause(); } catch {}
+        try { audioEl.srcObject = null; } catch {}
+        try { audioEl.remove?.(); } catch {}
+        return peer;
+      }
       peer.audioEl = audioEl;
       try {
         const ctx = await this._ensureAudioCtx();
+        if (this.peers.get(uid) !== peer || peer._attachSeq !== seq) {
+          try { audioEl.pause(); } catch {}
+          try { audioEl.srcObject = null; } catch {}
+          try { audioEl.remove?.(); } catch {}
+          return peer;
+        }
         if (ctx) {
           const limiter = this._ensureOutputLimiter(ctx);
           const src = ctx.createMediaStreamSource(stream);
@@ -947,6 +1085,7 @@
       const aTrack = stream.getAudioTracks?.()[0];
       if (aTrack) {
         aTrack.addEventListener('unmute', () => {
+          if (this.peers.get(uid) !== peer || peer._attachSeq !== seq) return;
           if (this.audioCtx && this.audioCtx.state === 'suspended') {
             this.audioCtx.resume().catch(() => {});
           }
@@ -960,31 +1099,43 @@
     }
 
     async _publishSfuMicTrack() {
-      if (!this.sfuRoom || !this._sfuConnected) return;
-      const lk = this._sfuLib();
-      const micTrack = this.processedStream?.getAudioTracks?.()[0];
-      if (!lk || !micTrack) return;
-      const isMusic = Boolean(this.topologyInfo?.is_music);
-      const bitrate = isMusic
-        ? Math.max(96000, Number(this.topologyInfo?.recommended_bitrate_bps) || 96000)
-        : (Number(this.topologyInfo?.recommended_bitrate_bps) || this.settings.bitrateBps || 48000);
-      try {
-        if (this._sfuMicPub?.track) {
-          await this.sfuRoom.localParticipant.unpublishTrack(this._sfuMicPub.track, false);
-          this._sfuMicPub = null;
+      if (this._sfuMicPublishPromise) return this._sfuMicPublishPromise;
+      this._sfuMicPublishPromise = (async () => {
+        if (!this.sfuRoom || !this._sfuConnected) return;
+        const lk = this._sfuLib();
+        const micTrack = this.processedStream?.getAudioTracks?.()[0];
+        if (!lk || !micTrack || micTrack.readyState !== 'live') return;
+        // Skip if this exact live mic track is already published
+        const curTrack = this._sfuMicPub?.track?.mediaStreamTrack;
+        if (curTrack && curTrack.id === micTrack.id && curTrack.readyState === 'live' && this.sfuRoom.localParticipant?.audioTrackPublications?.size > 0) {
+          return;
         }
-      } catch {}
-      try {
-        this._sfuMicPub = await this.sfuRoom.localParticipant.publishTrack(micTrack, {
-          name: 'mic',
-          source: lk.Track.Source.Microphone,
-          dtx: !isMusic,
-          red: !isMusic,
-          audioBitrate: bitrate,
-        });
-      } catch (err) {
-        console.warn('[VoiceEngine] SFU mic publish failed:', err);
-      }
+        const isMusic = Boolean(this.topologyInfo?.is_music);
+        const bitrate = isMusic
+          ? Math.max(96000, Number(this.topologyInfo?.recommended_bitrate_bps) || 96000)
+          : (Number(this.topologyInfo?.recommended_bitrate_bps) || this.settings.bitrateBps || 48000);
+        try {
+          if (this._sfuMicPub?.track) {
+            await this.sfuRoom.localParticipant.unpublishTrack(this._sfuMicPub.track, false);
+            this._sfuMicPub = null;
+          }
+        } catch {}
+        try {
+          this._sfuMicPub = await this.sfuRoom.localParticipant.publishTrack(micTrack, {
+            name: 'mic',
+            source: lk.Track.Source.Microphone,
+            dtx: !isMusic,
+            red: !isMusic,
+            audioBitrate: bitrate,
+          });
+        } catch (err) {
+          this._sfuMicPub = null;
+          console.warn('[VoiceEngine] SFU mic publish failed:', err);
+        }
+      })().finally(() => {
+        this._sfuMicPublishPromise = null;
+      });
+      return this._sfuMicPublishPromise;
     }
 
     async _publishSfuScreenTracks() {
@@ -1037,6 +1188,26 @@
       }
     }
 
+    _scheduleSfuReconnect() {
+      if (!this.inVoice || this.topologyInfo?.topology !== 'sfu' || !this._sfuLib()) return;
+      if (this._sfuReconnectTimer) return;
+      if (this._sfuReconnectAttempts >= 5) {
+        console.warn('[VoiceEngine] SFU reconnect limit reached, falling back to mesh');
+        this._sfuReconnectAttempts = 0;
+        this.setTopology({ topology: 'mesh' });
+        return;
+      }
+      const delays = [1000, 2000, 4000, 8000, 15000];
+      const delayMs = delays[Math.min(this._sfuReconnectAttempts, delays.length - 1)];
+      this._sfuReconnectAttempts += 1;
+      this._sfuReconnectTimer = setTimeout(() => {
+        this._sfuReconnectTimer = null;
+        if (this.inVoice && this.topologyInfo?.topology === 'sfu' && !this._sfuConnected) {
+          this.onSfuTokenRequest();
+        }
+      }, delayMs);
+    }
+
     async _connectSfu(info) {
       const lk = this._sfuLib();
       if (!lk || !info?.sfu_url || !info?.sfu_token) return false;
@@ -1045,8 +1216,28 @@
         this._activeTopology = 'sfu';
         return true;
       }
+      // Deduplicate concurrent connect attempts for the same SFU room (e.g. peer join/leave broadcasts)
+      if (this._sfuConnectPromise && this._sfuConnectingKey === roomKey) {
+        return this._sfuConnectPromise;
+      }
+      this._sfuConnectingKey = roomKey;
+      const connectPromise = this._connectSfuInner(info, roomKey).finally(() => {
+        if (this._sfuConnectPromise === connectPromise) {
+          this._sfuConnectPromise = null;
+          this._sfuConnectingKey = '';
+        }
+      });
+      this._sfuConnectPromise = connectPromise;
+      return connectPromise;
+    }
+
+    async _connectSfuInner(info, roomKey) {
+      const lk = this._sfuLib();
+      if (!lk || !info?.sfu_url || !info?.sfu_token) return false;
       const seq = ++this._sfuOpSeq;
-      await this._disconnectSfu({ clearWatching: false });
+      this._activeTopology = 'sfu';
+      await this._disconnectSfu({ clearWatching: false, keepKnown: true });
+      if (seq !== this._sfuOpSeq || !this.inVoice) return false;
       const isMusic = Boolean(info.is_music);
       const { Room, RoomEvent, Track } = lk;
       const room = new Room({
@@ -1061,6 +1252,26 @@
       });
       this.sfuRoom = room;
       this._sfuRoomKey = roomKey;
+
+      const syncRemoteParticipants = () => {
+        if (!room.remoteParticipants) return;
+        for (const participant of room.remoteParticipants.values()) {
+          const uid = String(participant?.identity || '');
+          if (!uid || uid === this.selfUid) continue;
+          for (const pub of participant.trackPublications?.values?.() || []) {
+            if (pub?.kind === Track.Kind.Audio && pub?.source !== Track.Source.ScreenShareAudio) {
+              if (!pub.isSubscribed && typeof pub.setSubscribed === 'function') {
+                try { pub.setSubscribed(true); } catch {}
+              }
+              const mst = pub?.track?.mediaStreamTrack;
+              const existing = this.peers.get(uid);
+              if (mst && (!existing || !existing.sfu || existing.remoteStream?.getAudioTracks?.()[0]?.id !== mst.id)) {
+                this._attachRemoteAudioPeer(uid, new MediaStream([mst]), { pc: null, sfu: true });
+              }
+            }
+          }
+        }
+      };
 
       room.on(RoomEvent.TrackPublished, (pub, participant) => {
         if (this.sfuRoom !== room) return;
@@ -1095,6 +1306,25 @@
           this.audioCtx.resume().catch(() => {});
         }
       });
+
+      room.on(RoomEvent.Reconnected, () => {
+        if (this.sfuRoom !== room) return;
+        this._sfuConnected = true;
+        this._sfuReconnectAttempts = 0;
+        syncRemoteParticipants();
+        if (this.processedStream) {
+          this._publishSfuMicTrack();
+        }
+      });
+
+      if (RoomEvent.ParticipantPermissionsChanged) {
+        room.on(RoomEvent.ParticipantPermissionsChanged, (_prev, participant) => {
+          if (this.sfuRoom !== room) return;
+          if (participant?.identity === this.selfUid && participant?.permissions?.canPublish && this.processedStream) {
+            this._publishSfuMicTrack();
+          }
+        });
+      }
 
       room.on(RoomEvent.TrackSubscribed, (track, pub, participant) => {
         if (this.sfuRoom !== room) return;
@@ -1137,7 +1367,7 @@
         }
         if (track?.kind === Track.Kind.Audio) {
           const p = this.peers.get(uid);
-          if (p?.sfu) this.removePeer(uid);
+          if (p?.sfu) this.removePeer(uid, { keepKnown: true });
         }
       });
 
@@ -1154,23 +1384,8 @@
       room.on(RoomEvent.Disconnected, () => {
         if (this.sfuRoom !== room) return;
         this._sfuConnected = false;
-        if (!this.inVoice || this._activeTopology !== 'sfu') return;
-        if (this._sfuReconnectTimer) return;
-        if (this._sfuReconnectAttempts >= 5) {
-          console.warn('[VoiceEngine] SFU reconnect limit reached, falling back to mesh');
-          this._sfuReconnectAttempts = 0;
-          this.setTopology({ topology: 'mesh' });
-          return;
-        }
-        const delays = [1000, 2000, 4000, 8000, 15000];
-        const delayMs = delays[Math.min(this._sfuReconnectAttempts, delays.length - 1)];
-        this._sfuReconnectAttempts += 1;
-        this._sfuReconnectTimer = setTimeout(() => {
-          this._sfuReconnectTimer = null;
-          if (this.inVoice && this._activeTopology === 'sfu' && !this._sfuConnected) {
-            this.onSfuTokenRequest();
-          }
-        }, delayMs);
+        this._sfuMicPub = null;
+        this._scheduleSfuReconnect();
       });
 
       try {
@@ -1187,24 +1402,7 @@
         }
         this._activeTopology = 'sfu';
         try { await room.startAudio?.(); } catch {}
-        // Attach any remote audio tracks already subscribed during room.connect().
-        if (room.remoteParticipants) {
-          for (const participant of room.remoteParticipants.values()) {
-            const uid = String(participant?.identity || '');
-            if (!uid || uid === this.selfUid) continue;
-            for (const pub of participant.trackPublications?.values?.() || []) {
-              if (pub?.kind === Track.Kind.Audio && pub?.source !== Track.Source.ScreenShareAudio) {
-                if (!pub.isSubscribed && typeof pub.setSubscribed === 'function') {
-                  try { pub.setSubscribed(true); } catch {}
-                }
-                const mst = pub?.track?.mediaStreamTrack;
-                if (mst && !this.peers.get(uid)?.sfu) {
-                  this._attachRemoteAudioPeer(uid, new MediaStream([mst]), { pc: null, sfu: true });
-                }
-              }
-            }
-          }
-        }
+        syncRemoteParticipants();
         if (this.processedStream) {
           await this._publishSfuMicTrack();
         }
@@ -1213,7 +1411,7 @@
         }
         // Make-before-break: close legacy P2P voice & screen peers now that SFU is live.
         for (const [uid, peer] of [...this.peers.entries()]) {
-          if (!peer.sfu) this.removePeer(uid);
+          if (!peer.sfu) this.removePeer(uid, { keepKnown: true });
         }
         for (const watcherUid of [...this.screenOutPeers.keys()]) {
           this.handleScreenWatcherLeft(watcherUid);
@@ -1223,19 +1421,22 @@
         }
         return true;
       } catch (err) {
-        console.warn('[VoiceEngine] SFU connect failed, staying on mesh:', err);
+        console.warn('[VoiceEngine] SFU connect failed, scheduling retry:', err);
         if (this.sfuRoom === room) {
           this.sfuRoom = null;
           this._sfuConnected = false;
           this._sfuRoomKey = '';
-          this._activeTopology = 'mesh';
+          this._sfuMicPub = null;
         }
         try { await room.disconnect(); } catch {}
+        if (seq === this._sfuOpSeq && this.inVoice && this.topologyInfo?.topology === 'sfu') {
+          this._scheduleSfuReconnect();
+        }
         return false;
       }
     }
 
-    async _disconnectSfu({ clearWatching = true } = {}) {
+    async _disconnectSfu({ clearWatching = true, keepKnown = false } = {}) {
       if (this._sfuReconnectTimer) {
         clearTimeout(this._sfuReconnectTimer);
         this._sfuReconnectTimer = null;
@@ -1246,20 +1447,21 @@
       this._sfuRoomKey = '';
       this._sfuRemoteScreenStreams.clear();
       if (clearWatching) this._sfuWatching.clear();
+      // Remove existing SFU peer entries BEFORE awaiting room.disconnect() so a newly joined room's peers are never wiped
+      for (const [uid, peer] of [...this.peers.entries()]) {
+        if (peer.sfu) this.removePeer(uid, { keepKnown });
+      }
       const room = this.sfuRoom;
       this.sfuRoom = null;
       if (room) {
         try { await room.disconnect(); } catch {}
-      }
-      for (const [uid, peer] of [...this.peers.entries()]) {
-        if (peer.sfu) this.removePeer(uid);
       }
     }
 
     setSfuToken(info) {
       if (!info?.sfu_url || !info?.sfu_token) return;
       this.topologyInfo = { ...this.topologyInfo, ...info };
-      if (this.inVoice && this._activeTopology === 'sfu' && !this._sfuConnected) {
+      if (this.inVoice && this.topologyInfo?.topology === 'sfu' && !this._sfuConnected) {
         this._connectSfu(this.topologyInfo);
       }
     }
@@ -1284,7 +1486,7 @@
         this._sfuOpSeq++;
         this._sfuReconnectAttempts = 0;
         this._activeTopology = 'mesh';
-        this._disconnectSfu({ clearWatching: false }).then(async () => {
+        this._disconnectSfu({ clearWatching: false, keepKnown: true }).then(async () => {
           if (!this.inVoice || this._activeTopology !== 'mesh') return;
           for (const uid of this._knownPeerUids) {
             if (!this.peers.has(uid)) {
@@ -1645,19 +1847,27 @@
     async listDevices() {
       if (!navigator.mediaDevices?.enumerateDevices) return { inputs: [], outputs: [] };
       const all = await navigator.mediaDevices.enumerateDevices();
-      return {
-        inputs: all.filter((d) => d.kind === 'audioinput'),
-        outputs: all.filter((d) => d.kind === 'audiooutput'),
-      };
+      const inputs = all.filter((d) => d.kind === 'audioinput');
+      const outputs = all.filter((d) => d.kind === 'audiooutput');
+      if (!this._lastDefaultInputLabel) {
+        const defIn = inputs.find((d) => d.deviceId === 'default')?.label || '';
+        if (defIn) this._lastDefaultInputLabel = defIn;
+      }
+      if (!this._lastDefaultOutputLabel) {
+        const defOut = outputs.find((d) => d.deviceId === 'default')?.label || '';
+        if (defOut) this._lastDefaultOutputLabel = defOut;
+      }
+      return { inputs, outputs };
     }
 
     async _ensureAudioCtx() {
       let created = false;
-      if (!this.audioCtx) {
+      if (!this.audioCtx || this.audioCtx.state === 'closed') {
         const Ctx = global.AudioContext || global.webkitAudioContext;
         if (!Ctx) return null;
         this.audioCtx = new Ctx({ sampleRate: 48000, latencyHint: this._getLatencyHint() });
         this._lastCaptureProfile = this.settings.captureModeProfile;
+        this._lastAudioCtxTime = null;
         created = true;
       }
       if (created && this.settings.outputDeviceId && typeof this.audioCtx.setSinkId === 'function') {
@@ -2010,13 +2220,7 @@
       }
 
       if (newTrack && oldTrack !== newTrack) {
-        for (const peer of this.peers.values()) {
-          if (!peer.pc) continue;
-          const sender = peer.pc.getSenders().find((s) => s.track && s.track.kind === 'audio');
-          if (sender) {
-            try { await sender.replaceTrack(newTrack); } catch {}
-          }
-        }
+        await this._upgradeP2PTrack(newTrack);
         if (this.isSfuActive()) {
           await this._publishSfuMicTrack();
         }
@@ -2128,6 +2332,9 @@
         }
         if (peer.audioEl) {
           peer.audioEl.muted = this.deafened || streamVoiceMuted;
+          if (!peer.audioEl.muted && peer.audioEl.paused) {
+            peer.audioEl.play().catch(() => {});
+          }
         }
       }
 
@@ -2155,13 +2362,23 @@
         try { await this.audioCtx.setSinkId(sinkId); } catch {}
       }
       for (const peer of this.peers.values()) {
-        if (peer.audioEl && typeof peer.audioEl.setSinkId === 'function') {
-          try { await peer.audioEl.setSinkId(sinkId); } catch {}
+        if (peer.audioEl) {
+          if (typeof peer.audioEl.setSinkId === 'function') {
+            try { await peer.audioEl.setSinkId(sinkId); } catch {}
+          }
+          if (!this.deafened && peer.audioEl.paused) {
+            peer.audioEl.play().catch(() => {});
+          }
         }
       }
       for (const peer of this.whisperPeers.values()) {
-        if (peer.audioEl && typeof peer.audioEl.setSinkId === 'function') {
-          try { await peer.audioEl.setSinkId(sinkId); } catch {}
+        if (peer.audioEl) {
+          if (typeof peer.audioEl.setSinkId === 'function') {
+            try { await peer.audioEl.setSinkId(sinkId); } catch {}
+          }
+          if (!this.deafened && peer.audioEl.paused) {
+            peer.audioEl.play().catch(() => {});
+          }
         }
       }
     }
@@ -2293,20 +2510,39 @@
           this._applyOutputVolumes();
         }
 
-        // Periodic playback & SFU track watchdog (every 2s) so audio never stalls silently.
+        // Periodic playback, AudioContext stall & SFU track watchdog (every 2s) so audio never stalls silently.
         if (this.inVoice && wallNow - this._lastPlaybackCheckAt >= 2000) {
           this._lastPlaybackCheckAt = wallNow;
-          if (this.audioCtx && this.audioCtx.state === 'suspended') {
-            this.audioCtx.resume().catch(() => {});
+          if (this.audioCtx) {
+            if (this.audioCtx.state === 'suspended') {
+              this.audioCtx.resume().catch(() => {});
+            }
+            const curT = this.audioCtx.currentTime;
+            const ctxStalled =
+              this.audioCtx.state === 'closed' ||
+              this.audioCtx.state === 'interrupted' ||
+              (this.audioCtx.state === 'running' && this._lastAudioCtxTime !== null && curT === this._lastAudioCtxTime);
+            this._lastAudioCtxTime = curT;
+            if (ctxStalled && wallNow - this._lastAutoRecoverAt >= 5000) {
+              this._lastAutoRecoverAt = wallNow;
+              this._handleDeviceChange();
+            }
           }
           for (const peer of this.peers.values()) {
             if (peer.audioEl && peer.audioEl.paused && !this.deafened) {
               peer.audioEl.play().catch(() => {});
             }
           }
-          if (this.isSfuActive() && this.sfuRoom?.remoteParticipants) {
+          if (this.isSfuActive() && this.sfuRoom) {
+            // Watchdog: ensure local mic track is actually published (recovers transient publish errors & unmutes)
+            const micTrack = this.processedStream?.getAudioTracks?.()[0];
+            const pubTrack = this._sfuMicPub?.track?.mediaStreamTrack;
+            const localAudioCount = this.sfuRoom.localParticipant?.audioTrackPublications?.size || 0;
+            if (micTrack && micTrack.readyState === 'live' && !this._isMicLocked() && (!pubTrack || pubTrack.id !== micTrack.id || pubTrack.readyState !== 'live' || localAudioCount === 0)) {
+              this._publishSfuMicTrack();
+            }
             const lk = this._sfuLib();
-            if (lk) {
+            if (lk && this.sfuRoom.remoteParticipants) {
               for (const participant of this.sfuRoom.remoteParticipants.values()) {
                 const pUid = String(participant?.identity || '');
                 if (!pUid || pUid === this.selfUid) continue;
@@ -2324,6 +2560,8 @@
                 }
               }
             }
+          } else if (this.topologyInfo?.topology === 'sfu' && this._sfuLib() && !this._sfuConnected && !this._sfuConnectPromise && !this._sfuReconnectTimer) {
+            this._scheduleSfuReconnect();
           }
         }
       }, 50);
@@ -2365,24 +2603,34 @@
       );
       if (wantSfu) {
         // Connect SFU and acquire mic/WASM in parallel so remote voices play in <500ms.
-        const micPromise = this._acquireMic().then(async (stream) => {
-          if (stream && this.inVoice && this.isSfuActive() && !this._sfuMicPub) {
+        const micPromise = (this._micReadyPromise = this._acquireMic().then(async (stream) => {
+          if (stream && this.inVoice && this.isSfuActive()) {
             await this._publishSfuMicTrack();
           }
           return stream;
-        });
+        }).finally(() => {
+          if (this._micReadyPromise === micPromise) this._micReadyPromise = null;
+        }));
         const sfuOk = await this._connectSfu(this.topologyInfo);
-        if (sfuOk) {
-          await micPromise;
+        await micPromise;
+        // Stay on SFU while server topology is SFU (reconnect scheduler handles transient failures)
+        if (sfuOk || (this.inVoice && this.topologyInfo?.topology === 'sfu')) {
           return;
         }
-        await micPromise;
       } else {
-        await this._acquireMic();
+        const micPromise = (this._micReadyPromise = this._acquireMic().finally(() => {
+          if (this._micReadyPromise === micPromise) this._micReadyPromise = null;
+        }));
+        await micPromise;
       }
       if (!this.inVoice) return;
       this._activeTopology = 'mesh';
-      await Promise.allSettled((peerUids || []).map((uid) => this.onPeerJoined(uid, true)));
+      const micTrack = this.processedStream?.getAudioTracks?.()[0];
+      if (micTrack) await this._upgradeP2PTrack(micTrack);
+      await Promise.allSettled((peerUids || []).map((uid) => {
+        const init = Boolean(this.selfUid && this.selfUid < uid);
+        return this.onPeerJoined(uid, init);
+      }));
     }
 
     leaveRoom() {
@@ -3303,38 +3551,96 @@
       }
     }
 
+    async _renegotiatePeer(peer, { iceRestart = false } = {}) {
+      if (!peer?.pc || peer.sfu || !this.inVoice || peer.makingOffer) return;
+      if (peer.pc.signalingState !== 'stable') return;
+      try {
+        if (iceRestart && typeof peer.pc.setConfiguration === 'function') {
+          try { peer.pc.setConfiguration({ iceServers: this.iceServers }); } catch {}
+        }
+        peer.makingOffer = true;
+        const offer = await peer.pc.createOffer({
+          offerToReceiveAudio: true,
+          offerToReceiveVideo: false,
+          iceRestart,
+        });
+        offer.sdp = mungeOpusSdp(offer.sdp, this.settings.bitrateBps);
+        await peer.pc.setLocalDescription(offer);
+        this.sendSignal({ type: 'rtc:offer', target_uid: peer.uid, sdp: peer.pc.localDescription });
+      } catch (err) {
+        console.warn('[VoiceEngine] renegotiate failed:', err);
+      } finally {
+        peer.makingOffer = false;
+      }
+    }
+
+    async _upgradeP2PTrack(newTrack) {
+      if (!newTrack) return;
+      for (const peer of this.peers.values()) {
+        if (!peer.pc || peer.sfu) continue;
+        let replaced = false;
+        let needsRenegotiate = false;
+        for (const tr of peer.pc.getTransceivers?.() || []) {
+          const isAudio = tr.sender?.track?.kind === 'audio' || tr.receiver?.track?.kind === 'audio' || tr.mid === '0';
+          if (!isAudio) continue;
+          try {
+            await tr.sender.replaceTrack(newTrack);
+            replaced = true;
+            if (tr.direction === 'recvonly' || tr.direction === 'inactive') {
+              tr.direction = 'sendrecv';
+              needsRenegotiate = true;
+            }
+            break;
+          } catch {}
+        }
+        if (!replaced && this.processedStream) {
+          try {
+            peer.pc.addTrack(newTrack, this.processedStream);
+            needsRenegotiate = true;
+          } catch {}
+        }
+        if (needsRenegotiate) {
+          await this._renegotiatePeer(peer, { iceRestart: false });
+        }
+      }
+    }
+
     _attachIceRecovery(peer, targetUid, isWhisper = false) {
       const { pc } = peer;
       const clearTimers = () => {
         if (peer.iceRestartTimer) { clearTimeout(peer.iceRestartTimer); peer.iceRestartTimer = null; }
         if (peer.iceCheckTimer) { clearTimeout(peer.iceCheckTimer); peer.iceCheckTimer = null; }
       };
+      const triggerIceRestart = () => {
+        this.sendSignal({ type: 'ice:refresh' });
+        if (!isWhisper) {
+          this._renegotiatePeer(peer, { iceRestart: true });
+        } else {
+          try { pc.restartIce?.(); } catch {}
+        }
+      };
       pc.oniceconnectionstatechange = () => {
         clearTimers();
         const st = pc.iceConnectionState;
         if (st === 'failed') {
-          this.sendSignal({ type: 'ice:refresh' });
-          try { pc.restartIce?.(); } catch {}
+          triggerIceRestart();
         } else if (st === 'disconnected') {
           peer.iceRestartTimer = setTimeout(() => {
             peer.iceRestartTimer = null;
             if (pc.iceConnectionState === 'disconnected') {
-              this.sendSignal({ type: 'ice:refresh' });
-              try { pc.restartIce?.(); } catch {}
+              triggerIceRestart();
             }
           }, 3000);
         } else if (st === 'checking' || st === 'new') {
           peer.iceCheckTimer = setTimeout(() => {
             peer.iceCheckTimer = null;
             if (pc.iceConnectionState === 'checking' || pc.iceConnectionState === 'new') {
-              this.sendSignal({ type: 'ice:refresh' });
-              try { pc.restartIce?.(); } catch {}
+              triggerIceRestart();
             }
           }, 6000);
         }
       };
       void targetUid;
-      void isWhisper;
     }
 
     async onPeerJoined(uid, initiator) {
@@ -3392,47 +3698,9 @@
         }
       };
 
-      pc.ontrack = async (ev) => {
+      pc.ontrack = (ev) => {
         const stream = ev.streams?.[0] || new MediaStream([ev.track]);
-        if (peer.sourceNode) { try { peer.sourceNode.disconnect(); } catch {} peer.sourceNode = null; }
-        if (peer.analyser) { try { peer.analyser.disconnect(); } catch {} peer.analyser = null; }
-        if (peer.gainNode) { try { peer.gainNode.disconnect(); } catch {} peer.gainNode = null; }
-        if (peer.audioEl) {
-          try { peer.audioEl.pause(); } catch {}
-          try { peer.audioEl.srcObject = null; } catch {}
-          try { peer.audioEl.remove?.(); } catch {}
-          peer.audioEl = null;
-        }
-        peer.remoteStream = stream;
-        const audioEl = new Audio();
-        audioEl.autoplay = true;
-        audioEl.srcObject = stream;
-        audioEl.muted = this.deafened;
-        if (typeof audioEl.setSinkId === 'function' && this.settings.outputDeviceId) {
-          try { await audioEl.setSinkId(this.settings.outputDeviceId); } catch {}
-        }
-        peer.audioEl = audioEl;
-        try {
-          const ctx = await this._ensureAudioCtx();
-          if (ctx) {
-            const limiter = this._ensureOutputLimiter(ctx);
-            const src = ctx.createMediaStreamSource(stream);
-            const an = ctx.createAnalyser();
-            an.fftSize = 512;
-            const gn = ctx.createGain();
-            gn.gain.value = this.deafened ? 0 : (this.peerVolumes.get(uid) ?? 1.0) * this.settings.outputVolume;
-            src.connect(an);
-            an.connect(gn);
-            gn.connect(limiter);
-            audioEl.volume = 0; // route through GainNode -> outputLimiter for 0-200% boost & ducking
-            peer.sourceNode = src;
-            peer.analyser = an;
-            peer.gainNode = gn;
-          }
-        } catch {
-          audioEl.volume = 1;
-        }
-        audioEl.play().catch(() => {});
+        this._attachRemoteAudioPeer(uid, stream, { pc, sfu: false });
       };
 
       pc.onconnectionstatechange = () => {
@@ -3468,6 +3736,10 @@
 
       if (!this.inVoice) return;
       if (this.isSfuActive() || (this.topologyInfo?.topology === 'sfu' && this._sfuLib())) return;
+      if (this._micReadyPromise) {
+        try { await this._micReadyPromise; } catch {}
+      }
+      if (!this.inVoice || this.isSfuActive() || (this.topologyInfo?.topology === 'sfu' && this._sfuLib())) return;
       const peer = this._createPeer(fromUid);
       const polite = !this.selfUid || this.selfUid < fromUid;
       const offerCollision = peer.makingOffer || peer.pc.signalingState !== 'stable';
@@ -3479,6 +3751,7 @@
           await peer.pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
         }
         await peer.pc.setRemoteDescription(new RTCSessionDescription(sdp));
+        peer.ignoreOffer = false;
         this._flushPendingIce(peer.pc, peer.pendingIce);
         const answer = await peer.pc.createAnswer();
         answer.sdp = mungeOpusSdp(answer.sdp, this.settings.bitrateBps);
@@ -3533,7 +3806,7 @@
       }
 
       const peer = this.peers.get(fromUid);
-      if (!peer) return;
+      if (!peer || !peer.pc || peer.ignoreOffer) return;
       if (!peer.pc.remoteDescription) {
         if (peer.pendingIce.length < MAX_PENDING_ICE) peer.pendingIce.push(candidate);
         return;
@@ -3543,8 +3816,8 @@
       } catch {}
     }
 
-    removePeer(uid) {
-      this._knownPeerUids.delete(uid);
+    removePeer(uid, { keepKnown = false } = {}) {
+      if (!keepKnown) this._knownPeerUids.delete(uid);
       const peer = this.peers.get(uid);
       if (!peer) return;
       if (peer.iceRestartTimer) {

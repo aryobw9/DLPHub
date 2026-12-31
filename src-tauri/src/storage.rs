@@ -1026,26 +1026,25 @@ pub fn deploy_client_modded_assets(deadlock_dir: &Path, mode: &str) -> Result<()
     Ok(())
 }
 
+fn is_custom_addon_rel(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/").to_ascii_lowercase();
+    norm.starts_with("game/citadel/addons/") || norm.starts_with("game/citadel/deadworks_mods/")
+}
+
 pub fn get_active_custom_files_needing_cleanup(deadlock_dir: &Path) -> Vec<String> {
     let mut files = Vec::new();
     let manifest_path = DeadworksManifest::manifest_path(deadlock_dir);
     if manifest_path.is_file() {
         let manifest = DeadworksManifest::load(deadlock_dir);
         for rel in &manifest.deployed_files {
+            if !is_custom_addon_rel(rel) {
+                continue;
+            }
             let full = deadlock_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
             if full.is_file() {
-                files.push(format!("Deployed mod asset: {}", rel));
+                files.push(format!("Deployed addon: {}", rel));
             }
         }
-    }
-
-    let deadworks_exe = deadlock_dir
-        .join("game")
-        .join("bin")
-        .join("win64")
-        .join("deadworks.exe");
-    if deadworks_exe.is_file() && !files.iter().any(|f| f.contains("deadworks.exe")) {
-        files.push("game/bin/win64/deadworks.exe".to_string());
     }
 
     let deadworks_mods_dir = deadlock_dir
@@ -1058,10 +1057,10 @@ pub fn get_active_custom_files_needing_cleanup(deadlock_dir: &Path) -> Vec<Strin
             for e in entries.flatten() {
                 count += 1;
                 if count <= 3 {
-                    files.push(format!(
-                        "citadel/deadworks_mods/{}",
-                        e.file_name().to_string_lossy()
-                    ));
+                    let entry_name = e.file_name().to_string_lossy().to_string();
+                    if !files.iter().any(|f| f.ends_with(&format!("deadworks_mods/{entry_name}"))) {
+                        files.push(format!("citadel/deadworks_mods/{entry_name}"));
+                    }
                 }
             }
             if count > 3 {
@@ -1157,8 +1156,45 @@ pub fn clean_all_mods_and_restore_vanilla(interactive: bool) {
         std::thread::sleep(Duration::from_millis(300));
     }
 
+    // Only remove custom addons we placed in addons/ or deadworks_mods/; leave DeadWorks binaries alone.
     let mut manifest = DeadworksManifest::load(deadlock_dir);
-    let _ = manifest.revert_all(deadlock_dir);
+    let root_canon = deadlock_dir.canonicalize().ok();
+    let mut remaining = Vec::new();
+    for rel in std::mem::take(&mut manifest.deployed_files) {
+        if !is_custom_addon_rel(&rel) {
+            remaining.push(rel);
+            continue;
+        }
+        let norm = rel.replace('/', std::path::MAIN_SEPARATOR_STR);
+        let rel_path = Path::new(&norm);
+        let all_normal = !norm.is_empty()
+            && rel_path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !all_normal {
+            remaining.push(rel);
+            continue;
+        }
+        let full = deadlock_dir.join(rel_path);
+        if let Ok(meta) = std::fs::symlink_metadata(&full) {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                if let (Some(rc), Ok(fc)) = (&root_canon, full.canonicalize()) {
+                    if fc.starts_with(rc) {
+                        let _ = safe_remove_file_with_retry(&full);
+                    }
+                }
+            }
+        }
+    }
+    manifest.deployed_files = remaining;
+    if manifest.deployed_files.is_empty() {
+        let manifest_path = DeadworksManifest::manifest_path(deadlock_dir);
+        if manifest_path.is_file() {
+            let _ = safe_remove_file_with_retry(&manifest_path);
+        }
+    } else {
+        manifest.save(deadlock_dir);
+    }
 
     let deadworks_mods_dir = deadlock_dir
         .join("game")
@@ -1166,41 +1202,6 @@ pub fn clean_all_mods_and_restore_vanilla(interactive: bool) {
         .join("deadworks_mods");
     if deadworks_mods_dir.is_dir() {
         let _ = std::fs::remove_dir_all(&deadworks_mods_dir);
-    }
-
-    let plugins_target = deadlock_dir
-        .join("game")
-        .join("bin")
-        .join("win64")
-        .join("managed")
-        .join("plugins");
-    if let Ok(entries) = std::fs::read_dir(&plugins_target) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                let fname = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_lowercase();
-                if fname.starts_with("abilitydraft")
-                    || fname.starts_with("cursedarena")
-                    || fname.starts_with("automatch")
-                {
-                    let _ = safe_remove_file_with_retry(&path);
-                }
-            }
-        }
-    }
-
-    for dir in [
-        deadlock_dir.join("game").join("bin").join("win64").join("lan_matches"),
-        deadlock_dir.join("game").join("citadel").join("lan_matches"),
-    ] {
-        let cmd_file = dir.join("server_cmd.txt");
-        if cmd_file.is_file() {
-            let _ = safe_remove_file_with_retry(&cmd_file);
-        }
     }
 
     let _ = crate::lan_supervisor::restore_gameinfo_vanilla(deadlock_dir);

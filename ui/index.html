@@ -244,40 +244,33 @@
               <div class="page-head">
                 <div>
                   <h1 class="page-title">Graphics Settings</h1>
-                  <p class="page-sub">Curated Source 2 presets, FOV, aspect ratio, visibility mods, and frame rate cap.</p>
                 </div>
               </div>
               <div class="grid-3" id="gfx-levels">
                 <button type="button" class="lvl-card" data-lvl="1">
-                  <div class="lvl-top"><span class="muted-xs uppercase">Level 1</span><span class="badge-blue">CPU</span></div>
+                  <div class="lvl-top"><span class="muted-xs uppercase">Level 1</span></div>
                   <div class="lvl-name">High Graphics</div>
-                  <div class="lvl-chips"><span class="lvl-chip on">GameInfo</span><span class="lvl-chip">Video</span><span class="lvl-chip">Mods</span></div>
                 </button>
                 <button type="button" class="lvl-card active" data-lvl="2">
-                  <div class="lvl-top"><span class="muted-xs uppercase">Level 2</span><span class="badge-green">CPU + GPU</span></div>
+                  <div class="lvl-top"><span class="muted-xs uppercase">Level 2</span></div>
                   <div class="lvl-name">Recommended</div>
-                  <div class="lvl-chips"><span class="lvl-chip on">GameInfo</span><span class="lvl-chip on">Video</span><span class="lvl-chip on">Mods</span></div>
                 </button>
-                <div class="lvl-card" role="button" tabindex="0" data-lvl="3">
-                  <div class="lvl-top"><span class="muted-xs uppercase">Level 3</span><span class="badge-amber">POTATO</span></div>
+                <button type="button" class="lvl-card" data-lvl="3" disabled aria-disabled="true" style="opacity:0.55;cursor:not-allowed;">
+                  <div class="lvl-top"><span class="muted-xs uppercase">Level 3</span><span class="badge-amber">COMING SOON</span></div>
                   <div class="lvl-name">PotatoLock</div>
-                  <div class="row-between mt-xs" style="gap:6px;flex-wrap:wrap;">
-                    <div class="lvl-chips" style="margin-top:0;"><span class="lvl-chip on">GameInfo</span><span class="lvl-chip on">VPK</span></div>
-                    <label class="row-gap-sm cursor-pointer muted-xs nowrap" id="lbl-hero-potato"><input type="checkbox" id="sw-hero-potato" class="chk" /><span>Hero Potato</span></label>
-                  </div>
-                </div>
+                </button>
               </div>
               <div class="panel-card row-between flex-wrap gap-md">
                 <div class="row-gap-md flex-wrap">
                   <span class="field-label uppercase">Engine Config</span>
-                  <select id="perf-preset-select" class="field" aria-label="Engine Config Preset" style="min-width:260px;"><option value="dmm-clean">DMM Clean (96)</option>
-<option value="optimizationlock">OptimizationLock (416)</option>
-<option value="eskay">Eskay's Config (291)</option>
-<option value="sqooky-max-fps">Sqooky's Max FPS (418)</option>
-<option value="kaizu-min-spec">Kaizuchaneru's Minimum Spec (256)</option>
-<option value="optilock-fps" selected>OptiLock FPS (Recommended) (463)</option>
-<option value="optilock-potato">OptiLock Potato (463)</option>
-<option value="optilock-ultra-potato">OptiLock Ultra Potato (Recommended) (463)</option></select>
+                  <select id="perf-preset-select" class="field" aria-label="Engine Config Preset" style="min-width:260px;"><option value="dmm-clean">DMM Clean (92)</option>
+<option value="optimizationlock">OptimizationLock (389)</option>
+<option value="eskay">Eskay's Config (386)</option>
+<option value="sqooky-max-fps">Sqooky's Max FPS (390)</option>
+<option value="kaizu-min-spec">Kaizuchaneru's Minimum Spec (257)</option>
+<option value="optilock-fps" selected>OptiLock FPS (Recommended) (462)</option>
+<option value="optilock-potato">OptiLock Potato (462)</option>
+<option value="optilock-ultra-potato">OptiLock Ultra Potato (Recommended) (462)</option></select>
                 </div>
                 <button type="button" class="btn btn-sm btn-open-perf">Details &amp; Tweaks</button>
               </div>
@@ -297,13 +290,8 @@
                     <div id="ar-disabled-msg" class="muted-xs hidden">Aspect ratio override disabled (uses default game aspect ratio).</div>
                   </div>
                 </div>
-                <div class="panel-card stack-sm">
+                <div class="panel-card stack-sm" id="gfx-mods-box">
                   <strong class="strong-md">Visual &amp; HUD Mods</strong>
-                  <div class="divide-y">
-                    <div class="tweak-row"><div><div class="strong-sm">Better Breakables</div><div class="muted-xs">Highlights crates &amp; golden statues · pak03</div></div><button type="button" class="sw" aria-label="Toggle Better Breakables"></button></div>
-                    <div class="tweak-row"><div><div class="strong-sm">Higher Brightness</div><div class="muted-xs">Lifts dark alleys &amp; mid-pit shadows · pak01</div></div><button type="button" class="sw" aria-label="Toggle Higher Brightness"></button></div>
-                    <div class="tweak-row"><div><div class="strong-sm">Reduce Clutter</div><div class="muted-xs">Trims debris &amp; decals cleanly · pak02</div></div><button type="button" class="sw" aria-label="Toggle Reduce Clutter"></button></div>
-                  </div>
                 </div>
               </div>
               <div class="panel-card stack-sm">
@@ -340,7 +328,7 @@
               </div>
               <div id="lat-progress-wrap" class="progress-card hidden">
                 <div class="row-between"><span class="strong-sm" id="lat-prog-lbl">Benchmarking...</span><span class="mono-sm" id="lat-prog-pct">0%</span></div>
-                <div class="prog-track"><div class="prog-fill" id="lat-prog-fill" style="width:0%"></div></div>
+                <div class="prog-track"><div class="prog-fill" id="lat-prog-fill" style="transform:scaleX(0)"></div></div>
               </div>
               <div id="lat-servers" class="stack-md">
                 <div id="cluster-grid" class="grid-clusters"></div>
@@ -1557,6 +1545,16 @@
                 </div>
                 <div class="theme-grid" id="prof-theme-grid"></div>
               </div>
+              <div class="prof-section-card row-between flex-wrap gap-md">
+                <div class="stack-xs">
+                  <strong class="strong-sm">UI Motion</strong>
+                  <div class="muted-xs">Tactile spotlights, gliding tabs, and number tickers. Auto-pauses while gaming.</div>
+                </div>
+                <div class="seg-tabs" id="motion-mode-tabs" role="group" aria-label="UI Motion">
+                  <button type="button" class="seg-tab active" data-motion-opt="full" aria-pressed="true">Full</button>
+                  <button type="button" class="seg-tab" data-motion-opt="reduced" aria-pressed="false">Reduced</button>
+                </div>
+              </div>
             </div>
 
             <!-- Section: Account (Merged Identity, Name, Password, DLP Linked OTP & VIP) -->
@@ -2068,6 +2066,7 @@
   <script src="vendor/livekit-client.umd.min.js" defer></script>
   <script src="voice-engine.js"></script>
   <script src="draw-engine.js"></script>
+  <script src="ui-motion.js"></script>
   <script src="studio-voice.js"></script>
   <script src="studio-game.js"></script>
 </body>

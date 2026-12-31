@@ -809,6 +809,16 @@
                 </div>
                 <div class="theme-grid" id="prof-theme-grid"></div>
               </div>
+              <div class="prof-section-card row-between flex-wrap gap-md">
+                <div class="stack-xs">
+                  <strong class="strong-sm">UI Motion</strong>
+                  <div class="muted-xs">Tactile spotlights, gliding tabs, and number tickers. Auto-pauses while gaming.</div>
+                </div>
+                <div class="seg-tabs" id="motion-mode-tabs" role="group" aria-label="UI Motion">
+                  <button type="button" class="seg-tab active" data-motion-opt="full" aria-pressed="true">Full</button>
+                  <button type="button" class="seg-tab" data-motion-opt="reduced" aria-pressed="false">Reduced</button>
+                </div>
+              </div>
             </div>
 
             <!-- Section: Account (Merged Identity, Name, Password, DLP Linked OTP & VIP) -->
@@ -1255,6 +1265,7 @@
   <script src="vendor/livekit-client.umd.min.js" defer></script>
   <script src="voice-engine.js"></script>
   <script src="draw-engine.js"></script>
+  <script src="ui-motion.js"></script>
   <script src="studio-voice.js"></script>
   </body>
 </html>

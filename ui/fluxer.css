@@ -285,7 +285,7 @@
     .bot-tag { font-size: 9.5px; font-weight: 600; padding: 1px 5px; border-radius: 4px; background: var(--bg-3); color: var(--ink-2); letter-spacing: 0.01em; }
     .prio-tag { font-size: 9.5px; font-weight: 600; padding: 1px 5px; border-radius: 4px; background: rgba(255,255,255,0.06); color: var(--amber-hi); }
     /* Small cubic LIVE tag anchored top-right of the user's name */
-    .u-live-pill { display: inline-flex; align-items: center; justify-content: center; font-size: 6.5px; font-weight: 800; letter-spacing: 0.03em; text-transform: uppercase; padding: 1.5px 3px; border-radius: 2px; background: #dc2626; border: 0; color: #fff; flex-shrink: 0; line-height: 1; margin-left: 2px; margin-top: -1px; align-self: flex-start; cursor: pointer; transition: background 110ms ease, box-shadow 110ms ease; }
+    .u-live-pill { display: inline-flex; align-items: center; justify-content: center; font-size: 6.5px; font-weight: 800; letter-spacing: 0.03em; text-transform: uppercase; padding: 1.5px 3px; border-radius: 2px; background: #dc2626; border: 0; color: #fff; flex-shrink: 0; line-height: 1; margin-left: 2px; margin-top: -1px; align-self: flex-start; cursor: pointer; transition: background 110ms ease; }
     .u-live-pill:hover { background: #ef4444; }
     .u-live-pill.is-watching { background: #ef4444; box-shadow: 0 0 0 1px rgba(255,255,255,0.85); }
     .bulk-bar { padding: 7px 10px; background: var(--bg-0); border-top: 1px solid var(--line-hi); display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; flex-shrink: 0; }
@@ -372,9 +372,9 @@
 
     .sw { width: 30px; height: 16px; border-radius: 3px; background: #13151b; border: 1px solid rgba(255, 255, 255, 0.14); position: relative; cursor: pointer; flex-shrink: 0; padding: 0; transition: background-color 140ms ease, border-color 140ms ease; }
     .sw:hover:not(:disabled) { background: #1b1e27; border-color: rgba(255, 255, 255, 0.24); }
-    .sw::after { content: ""; position: absolute; top: 2px; left: 2px; width: 10px; height: 10px; border-radius: 1.5px; background: #606778; transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms ease, width 110ms ease; }
+    .sw::after { content: ""; position: absolute; top: 2px; left: 2px; width: 10px; height: 10px; border-radius: 1.5px; background: #606778; transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms ease; }
     .sw:hover:not(:disabled)::after { background: #8c93a4; }
-    .sw:active:not(:disabled)::after { width: 12px; }
+    .sw:active:not(:disabled)::after { transform: scaleX(1.18); transform-origin: left center; }
     .sw.on { background: var(--accent); border-color: var(--accent); }
     .sw.on:hover:not(:disabled) { background: #ffffff; border-color: #ffffff; }
     .sw.on::after { transform: translateX(14px); background: var(--bg-0); }
@@ -425,7 +425,7 @@
     .progress-card { background: var(--bg-1); border: 1px solid var(--line-hi); border-radius: var(--rad-sm); padding: 10px 14px; display: flex; flex-direction: column; gap: 6px; }
     .prog-track { height: 6px; border-radius: 2px; background: var(--bg-0); overflow: hidden; border: 1px solid var(--line); }
     .prog-track.sm { height: 5px; }
-    .prog-fill { height: 100%; background: var(--accent); border-radius: 1px; transition: width 0.16s ease; }
+    .prog-fill { height: 100%; width: 100%; transform-origin: 0 50%; transform: scaleX(0); background: var(--accent); border-radius: 1px; transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1); }
     .toolbar-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
     .cluster-card { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: var(--rad-sm); background: var(--ctrl-bg); border: 1px solid var(--line); text-align: left; cursor: pointer; transition: background 110ms ease, border-color 110ms ease, opacity 110ms ease; }
     .cluster-card:hover { background: var(--ctrl-bg-hi); border-color: var(--line-hi); }
@@ -465,7 +465,7 @@
     .chat-hdr { height: 46px; padding: 0 20px; border-bottom: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; }
     .chat-pin { padding: 8px 20px; background: var(--bg-1); border-bottom: 1px solid var(--line); font-size: 12px; color: var(--ink-2); display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-shrink: 0; }
     .chat-feed { flex: 1; overflow-y: auto; padding: 18px 22px; display: flex; flex-direction: column; gap: 14px; }
-    .chat-msg { display: flex; gap: 12px; padding: 4px 8px; border-radius: 6px; }
+    .chat-msg { display: flex; gap: 12px; padding: 4px 8px; border-radius: 6px; content-visibility: auto; contain-intrinsic-size: 0 54px; }
     .chat-msg:hover { background: rgba(255,255,255,0.02); }
     .chat-msg .reply-btn { opacity: 0.25; transition: opacity 0.14s; }
     .chat-msg:hover .reply-btn { opacity: 1; }
@@ -505,7 +505,7 @@
     .te-chrome { background: linear-gradient(180deg, #ffffff 0%, #cbd5e1 48%, #64748b 52%, #e2e8f0 100%); -webkit-background-clip: text; background-clip: text; color: transparent !important; filter: drop-shadow(0 1.5px 0 rgba(0,0,0,0.75)); }
     .te-ember { color: #fef3c7 !important; padding: 0 0.12em; text-shadow: 0 0 4px #f59e0b, 0 -1px 8px #ef4444, 0 1px 2px rgba(0,0,0,0.8); }
     .te-goldleaf { background: linear-gradient(180deg, #fef3c7 0%, #eab308 48%, #92400e 52%, #fde68a 100%); -webkit-background-clip: text; background-clip: text; color: transparent !important; filter: drop-shadow(0 1.5px 0 rgba(0,0,0,0.8)); }
-    .te-prismfoil { background: linear-gradient(115deg, #38bdf8 0%, #e0f2fe 28%, #c084fc 52%, #fde047 76%, #4ade80 100%); background-size: 240% auto; -webkit-background-clip: text; background-clip: text; color: transparent !important; animation: taRainbow 4s linear infinite; }
+    .te-prismfoil { background: linear-gradient(115deg, #38bdf8 0%, #e0f2fe 28%, #c084fc 52%, #fde047 76%, #4ade80 100%); background-size: 240% auto; -webkit-background-clip: text; background-clip: text; color: transparent !important; animation: taRainbow 6s linear infinite; }
     .te-brassplate { background: linear-gradient(135deg, rgba(214,180,112,0.22), rgba(20,18,14,0.88)); color: #f6e7c8 !important; border: 1px solid rgba(214,180,112,0.48); padding: 1px 7px; border-radius: 3px; }
     .te-cyberplate { background: linear-gradient(135deg, rgba(14,165,233,0.2), rgba(11,17,30,0.9)); color: #e0f2fe !important; border: 1px solid rgba(56,189,248,0.45); border-left-width: 2.5px; padding: 1px 7px; border-radius: 3px; }
     .te-crimsonplate { background: linear-gradient(135deg, rgba(220,38,38,0.24), rgba(24,11,15,0.9)); color: #fecaca !important; border: 1px solid rgba(239,68,68,0.48); padding: 1px 7px; border-radius: 3px; }
@@ -514,36 +514,36 @@
     /* Keep clipped gradient text visible inside per-character animation spans (Chromium stacking context fix) */
     .te-chrome .ta-ch { background: linear-gradient(180deg, #ffffff 0%, #cbd5e1 48%, #64748b 52%, #e2e8f0 100%); -webkit-background-clip: text; background-clip: text; color: transparent !important; }
     .te-goldleaf .ta-ch { background: linear-gradient(180deg, #fef3c7 0%, #eab308 48%, #92400e 52%, #fde68a 100%); -webkit-background-clip: text; background-clip: text; color: transparent !important; }
-    .te-prismfoil .ta-ch { background: linear-gradient(115deg, #38bdf8 0%, #e0f2fe 28%, #c084fc 52%, #fde047 76%, #4ade80 100%); background-size: 240% auto; -webkit-background-clip: text; background-clip: text; color: transparent !important; animation: taRainbow 4s linear infinite; }
+    .te-prismfoil .ta-ch { background: linear-gradient(115deg, #38bdf8 0%, #e0f2fe 28%, #c084fc 52%, #fde047 76%, #4ade80 100%); background-size: 240% auto; -webkit-background-clip: text; background-clip: text; color: transparent !important; animation: taRainbow 6s linear infinite; }
     .te-chrome.ta-ch-host, .te-goldleaf.ta-ch-host, .te-prismfoil.ta-ch-host { background: none !important; -webkit-background-clip: border-box !important; background-clip: border-box !important; color: inherit !important; animation: none !important; }
     .ta-inner-fx { display: inline-block; }
 
-    /* Text Animations (Per-character .ta-ch + Kinetic Statlocker Suite) */
-    .ta-ch { display: inline-block; will-change: transform, opacity; }
-    .ta-wave .ta-ch { animation: taChWave 1.35s ease-in-out infinite; animation-delay: calc(var(--ci, 0) * 75ms); }
-    .ta-bubble .ta-ch { animation: taChBubble 1.7s cubic-bezier(0.34, 1.56, 0.64, 1) infinite; animation-delay: calc(var(--ci, 0) * 95ms); }
-    .ta-dissolve .ta-ch { animation: taChDissolve 2.2s ease-in-out infinite; animation-delay: calc(var(--ci, 0) * 140ms); }
-    .ta-melt .ta-ch { transform-origin: top center; animation: taChMelt 2.1s ease-in-out infinite; animation-delay: calc(var(--ci, 0) * 120ms); }
-    .ta-warmup .ta-ch { animation: taChWarmup 2.6s ease-in-out infinite; animation-delay: calc(var(--ci, 0) * 130ms); }
-    .ta-float .ta-ch { animation: taChFloat 2.2s ease-in-out infinite; animation-delay: calc(var(--ci, 0) * 110ms); }
-    .ta-breathing { display: inline-block; animation: taBreath 2.6s ease-in-out infinite; }
-    .ta-flicker { display: inline-block; animation: taFlicker 3.2s linear infinite; }
-    .ta-glitch { display: inline-block; animation: taGlitch 2.2s steps(1) infinite; }
-    .ta-heartbeat { display: inline-block; animation: taBeat 1.4s ease-in-out infinite; }
-    .ta-shimmer { display: inline-block; background: linear-gradient(110deg, var(--st-col, #d5dae6) 35%, #ffffff 50%, var(--st-col, #d5dae6) 65%); background-size: 250% 100%; -webkit-background-clip: text; background-clip: text; color: transparent !important; animation: taShimmer 2.2s linear infinite; }
-    .ta-swing { display: inline-block; transform-origin: top center; animation: taSwing 2.2s ease-in-out infinite; }
+    /* Text Animations (Per-character .ta-ch + Kinetic Statlocker Suite — GPU-safe) */
+    .ta-ch { display: inline-block; }
+    .ta-wave .ta-ch { animation: taChWave 2.05s ease-in-out infinite; animation-delay: calc(var(--ci, 0) * 115ms); }
+    .ta-bubble .ta-ch { animation: taChBubble calc(max(var(--cc, 8), 6) * 115ms + 1350ms) cubic-bezier(0.34, 1.56, 0.64, 1) infinite; animation-delay: calc(var(--ci, 0) * 115ms); }
+    .ta-dissolve .ta-ch { animation: taChDissolve 3.3s ease-in-out infinite; animation-delay: calc(var(--ci, 0) * 210ms); }
+    .ta-melt .ta-ch { transform-origin: top center; animation: taChMelt 3.15s ease-in-out infinite; animation-delay: calc(var(--ci, 0) * 180ms); }
+    .ta-warmup .ta-ch { animation: taChWarmup 3.9s ease-in-out infinite; animation-delay: calc(var(--ci, 0) * 195ms); }
+    .ta-float .ta-ch { animation: taChFloat 3.3s ease-in-out infinite; animation-delay: calc(var(--ci, 0) * 165ms); }
+    .ta-breathing { display: inline-block; animation: taBreath 3.9s ease-in-out infinite; }
+    .ta-flicker { display: inline-block; animation: taFlicker 4.8s linear infinite; }
+    .ta-glitch { display: inline-block; animation: taGlitch 3.3s steps(1) infinite; }
+    .ta-heartbeat { display: inline-block; animation: taBeat 2.1s ease-in-out infinite; }
+    .ta-shimmer { display: inline-block; background: linear-gradient(110deg, var(--st-col, #d5dae6) 35%, #ffffff 50%, var(--st-col, #d5dae6) 65%); background-size: 250% 100%; -webkit-background-clip: text; background-clip: text; color: transparent !important; animation: taShimmer 3.3s linear infinite; }
+    .ta-swing { display: inline-block; transform-origin: top center; animation: taSwing 3.3s ease-in-out infinite; }
     .ta-mirrored { display: inline-block; transform: scaleX(-1); }
-    .ta-rainbow { display: inline-block; background: linear-gradient(90deg,#f87171,#fbbf24,#4ade80,#38bdf8,#a78bfa,#fb7185,#f87171); background-size: 300% auto; -webkit-background-clip: text; background-clip: text; color: transparent !important; animation: taRainbow 2.6s linear infinite; }
+    .ta-rainbow { display: inline-block; background: linear-gradient(90deg,#f87171,#fbbf24,#4ade80,#38bdf8,#a78bfa,#fb7185,#f87171); background-size: 300% auto; -webkit-background-clip: text; background-clip: text; color: transparent !important; animation: taRainbow 3.9s linear infinite; }
     @keyframes taChWave { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-4.5px); } }
-    @keyframes taChBubble { 0%,45%,100% { transform: scale(1); } 18% { transform: scale(1.28) translateY(-2px); } 32% { transform: scale(0.94); } }
-    @keyframes taChDissolve { 0%,100% { opacity: 1; filter: blur(0); } 50% { opacity: 0.14; filter: blur(1.8px); } }
+    @keyframes taChBubble { 0%,24%,100% { transform: scale(1); } 10% { transform: scale(1.28) translateY(-2px); } 18% { transform: scale(0.94); } }
+    @keyframes taChDissolve { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.14; transform: scale(0.94); } }
     @keyframes taChMelt { 0%,60%,100% { transform: scaleY(1) translateY(0); } 30% { transform: scaleY(1.36) translateY(2.5px); } }
-    @keyframes taChWarmup { 0%,18% { opacity: 0.18; filter: brightness(0.6); } 35%,80% { opacity: 1; filter: brightness(1.25); } 100% { opacity: 0.18; } }
+    @keyframes taChWarmup { 0%,18% { opacity: 0.18; } 35%,80% { opacity: 1; } 100% { opacity: 0.18; } }
     @keyframes taChFloat { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-2.5px); } }
     @keyframes taRainbow { 0% { background-position: 0% 50%; } 100% { background-position: 300% 50%; } }
     @keyframes taBreath { 0%,100% { opacity: 0.62; transform: scale(0.985); } 50% { opacity: 1; transform: scale(1.045); } }
     @keyframes taFlicker { 0%,17%,19%,23%,58%,60%,62%,100% { opacity: 1; } 18%,59% { opacity: 0.15; } 22%,61% { opacity: 0.45; } }
-    @keyframes taGlitch { 0%,84%,100% { transform: translate(0,0); text-shadow: none; } 86% { transform: translate(-2px,0.5px); text-shadow: 2px 0 #38bdf8, -2px 0 #f87171; } 89% { transform: translate(2px,-0.5px); text-shadow: -2px 0 #4ade80, 2px 0 #fb7185; } 92% { transform: translate(-1px,0); text-shadow: 1.5px 0 #38bdf8, -1.5px 0 #f87171; } 95% { transform: translate(0,0); text-shadow: none; } }
+    @keyframes taGlitch { 0%,84%,100% { transform: translate3d(0,0,0); opacity: 1; } 86% { transform: translate3d(-2px,0.5px,0); opacity: 0.88; } 89% { transform: translate3d(2px,-0.5px,0); opacity: 0.94; } 92% { transform: translate3d(-1px,0,0); opacity: 0.9; } 95% { transform: translate3d(0,0,0); opacity: 1; } }
     @keyframes taBeat { 0%,100% { transform: scale(1); } 14% { transform: scale(1.13); } 26% { transform: scale(1); } 40% { transform: scale(1.09); } 56% { transform: scale(1); } }
     @keyframes taShimmer { 0% { background-position: 200% 0; } 100% { background-position: -50% 0; } }
     @keyframes taSwing { 0%,100% { transform: rotate(0deg); } 25% { transform: rotate(4deg); } 75% { transform: rotate(-4deg); } }
@@ -623,9 +623,9 @@
     /* Calibrated -50 to +50 dB Ruler */
     .vad-ruler-wrap { position: relative; height: 44px; border-radius: 6px; background: #14161c; border: 1px solid var(--line-hi); overflow: hidden; user-select: none; cursor: ew-resize; }
     .vad-scale { position: absolute; left: 16px; right: 16px; top: 0; bottom: 0; pointer-events: none; }
-    .vad-live-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0%; background: linear-gradient(90deg, rgba(35,165,90,0.22), rgba(35,165,90,0.42)); pointer-events: none; transition: width 55ms linear; }
+    .vad-live-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 100%; transform-origin: 0 50%; transform: scaleX(0); background: linear-gradient(90deg, rgba(35,165,90,0.22), rgba(35,165,90,0.42)); pointer-events: none; transition: transform 55ms linear; }
     .vad-live-fill.hot { background: linear-gradient(90deg, rgba(230,169,46,0.28), rgba(224,72,74,0.44)); }
-    .vad-peak-hold { position: absolute; top: 3px; bottom: 3px; width: 2px; border-radius: 1px; background: rgba(255,255,255,0.68); pointer-events: none; transform: translateX(-50%); transition: left 60ms linear, opacity 140ms ease; }
+    .vad-peak-hold { position: absolute; left: 0; top: 3px; bottom: 3px; width: 2px; border-radius: 1px; background: rgba(255,255,255,0.68); pointer-events: none; transform: translate3d(0, 0, 0); transition: transform 60ms linear, opacity 140ms ease; }
     .vad-ticks { position: absolute; inset: 0; pointer-events: none; }
     .vad-tick { position: absolute; bottom: 5px; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 3px; }
     .vad-tick span { font-size: 9.5px; line-height: 1; color: var(--ink-3); font-variant-numeric: tabular-nums; }
@@ -712,10 +712,9 @@
       transform: translate3d(-4px, 4px, 0) scale(0.975);
       visibility: hidden;
       pointer-events: none;
-      will-change: opacity, transform;
       transition:
         opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
-        transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+        transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
         visibility 0s linear 180ms;
     }
     .hover-card.is-open {
@@ -1012,12 +1011,30 @@ html[data-client-mode="web"] [data-desktop-only="1"] { display: none !important;
 
 /* ===== Stage 3A: Typography, Accessibility, 3-Col Profile, Image Editor, Banners, Chat, DSP, Hub & 10-Tab Admin ===== */
 
-/* Unfocused animation pause (u04) */
-body.app-unfocused *,
-body.app-unfocused *::before,
-body.app-unfocused *::after {
+/* Unfocused animation pause (targeted selectors instead of universal * recalc) */
+body.app-unfocused .ta-ch,
+body.app-unfocused .ta-breathing,
+body.app-unfocused .ta-flicker,
+body.app-unfocused .ta-glitch,
+body.app-unfocused .ta-heartbeat,
+body.app-unfocused .ta-shimmer,
+body.app-unfocused .ta-swing,
+body.app-unfocused .ta-rainbow,
+body.app-unfocused .te-prismfoil,
+body.app-unfocused .sync-spin,
+body.app-unfocused .vf-bar.is-connecting .vf-live-dot,
+html[data-motion-paused="1"] .ta-ch,
+html[data-motion-paused="1"] .ta-breathing,
+html[data-motion-paused="1"] .ta-flicker,
+html[data-motion-paused="1"] .ta-glitch,
+html[data-motion-paused="1"] .ta-heartbeat,
+html[data-motion-paused="1"] .ta-shimmer,
+html[data-motion-paused="1"] .ta-swing,
+html[data-motion-paused="1"] .ta-rainbow,
+html[data-motion-paused="1"] .te-prismfoil,
+html[data-motion-paused="1"] .sync-spin,
+html[data-motion-paused="1"] .vf-bar.is-connecting .vf-live-dot {
   animation-play-state: paused !important;
-  transition: none !important;
 }
 
 /* Native text cursor on editable fields & subtle active state on icon buttons */
@@ -1446,10 +1463,9 @@ body.app-unfocused *::after {
   transform: translate3d(-4px, 4px, 0) scale(0.975);
   visibility: hidden;
   pointer-events: none;
-  will-change: opacity, transform;
   transition:
     opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
     visibility 0s linear 180ms;
 }
 .ch-hover-card.is-open {
@@ -2921,10 +2937,12 @@ body.ss-overlay-body .ss-screen-toolbox { left: 8px; }
 }
 .dsp-meter-fill {
   height: 100%;
-  width: 0%;
+  width: 100%;
+  transform-origin: 0 50%;
+  transform: scaleX(0);
   background: linear-gradient(90deg, var(--green), var(--green-hi));
   border-radius: 1px;
-  transition: width 0.08s linear;
+  transition: transform 0.08s linear;
 }
 .dsp-click-led {
   display: inline-flex;
@@ -3574,7 +3592,6 @@ body.ss-overlay-body .ss-screen-toolbox { left: 8px; }
     height: 100%;
     border-right: 0;
     transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
-    will-change: transform;
   }
   .app[data-mobile-view="channels"] .sidebar {
     transform: translate3d(0, 0, 0);
@@ -3931,7 +3948,7 @@ body.ss-overlay-body .ss-screen-toolbox { left: 8px; }
     font-weight: 700;
     cursor: pointer;
     flex: 1;
-    transition: background 180ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms ease, flex-grow 180ms ease;
+    transition: background 180ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms ease;
   }
   .mob-nav-btn .mob-nav-lbl { display: none; white-space: nowrap; }
   .mob-nav-btn.active {
@@ -4567,3 +4584,145 @@ body.ss-overlay-body .ss-screen-toolbox { left: 8px; }
 .dpi-grade-box.grade-s { background: #d97706; }
 .dpi-grade-box.grade-a { background: #16a34a; }
 .stat-highlight { color: #fbbf24 !important; font-weight: 800; }
+
+/* ==========================================================================
+ * Clean Tactical Motion & Surfaces (Pure Matte Studio — 100% GPU-Composited)
+ * 0 backdrop-filter, 0 mask-composite, 0 @property gradient loops.
+ * ========================================================================== */
+@keyframes dlpPaneSettle {
+  from { opacity: 0; transform: translate3d(0, 4px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+/* Smooth pane settle + single CSS entrance for modals, toasts & menus */
+html[data-motion="full"] .tab-pane {
+  animation: dlpPaneSettle 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+html[data-motion="full"] .toast:not(.hidden),
+html[data-motion="full"] .srv-switcher-menu:not(.hidden) {
+  animation: gpuPopIn 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+html[data-motion="full"] .btn:active:not(:disabled),
+html[data-motion="full"] .lvl-card:active:not(:disabled),
+html[data-motion="full"] .fps-pill:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+/* 1. GPU-Only Gliding Active Indicators (translate3d + scaleX/scaleY, no width/height animation) */
+.has-motion-glide { position: relative; }
+.motion-glide-bar {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 100px;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--accent);
+  box-shadow: 0 0 4px color-mix(in srgb, var(--accent) 45%, transparent);
+  pointer-events: none;
+  opacity: 0;
+  z-index: 4;
+  transform-origin: 0 0;
+  will-change: transform;
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease;
+}
+.has-motion-pill > .seg-tab,
+.has-motion-pill > .fps-pill {
+  position: relative;
+  z-index: 2;
+  transition: color 140ms ease;
+}
+html[data-motion="full"] .has-motion-pill > .seg-tab.active,
+html[data-motion="full"] .has-motion-pill > .fps-pill.active {
+  background: transparent !important;
+  border-color: transparent !important;
+}
+.motion-glide-pill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100px;
+  height: 100px;
+  border-radius: 4px;
+  background: var(--bg-3);
+  border: 0;
+  pointer-events: none;
+  opacity: 0;
+  z-index: 1;
+  transform-origin: 0 0;
+  will-change: transform;
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease;
+}
+#fps-group .motion-glide-pill {
+  background: var(--accent);
+  box-shadow: 0 0 4px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.motion-glide-vbar {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 2px;
+  height: 100px;
+  border-radius: 0 2px 2px 0;
+  background: var(--accent);
+  box-shadow: 0 0 4px color-mix(in srgb, var(--accent) 45%, transparent);
+  pointer-events: none;
+  opacity: 0;
+  z-index: 3;
+  transform-origin: 0 0;
+  will-change: transform;
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease;
+}
+.motion-glide-bar.is-snap,
+.motion-glide-pill.is-snap,
+.motion-glide-vbar.is-snap {
+  transition: none !important;
+}
+
+/* 2. Lightweight GPU-Translated Pointer Sheen (Small Cards Only, Zero mask-composite) */
+.lvl-card,
+.cluster-card,
+.theme-card {
+  position: relative;
+  overflow: hidden;
+}
+.motion-spot-glow {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 220px;
+  height: 220px;
+  border-radius: 50%;
+  pointer-events: none;
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.065) 0%, transparent 70%);
+  transform: translate3d(-220px, -220px, 0);
+  will-change: transform;
+  z-index: 0;
+}
+.lvl-card > *,
+.cluster-card > *,
+.theme-card > * {
+  position: relative;
+  z-index: 1;
+}
+
+/* 3. Clean Static Gold Highlight on VIP Card (0 paint loop) */
+#prof-vip-card {
+  border-color: rgba(252, 211, 77, 0.42);
+  box-shadow: inset 0 1px 0 rgba(252, 211, 77, 0.16);
+}
+
+/* 4. Reduced Motion */
+html[data-motion="reduced"] .motion-glide-bar,
+html[data-motion="reduced"] .motion-glide-pill,
+html[data-motion="reduced"] .motion-glide-vbar,
+html[data-motion="reduced"] .motion-spot-glow {
+  display: none !important;
+}
+html[data-motion="reduced"] *,
+html[data-motion="reduced"] *::before,
+html[data-motion="reduced"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+}

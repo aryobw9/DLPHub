@@ -65,26 +65,9 @@ pub async fn apply_perf_optimization_cmd(
     let mut req_mut = req;
     req_mut.deadlock_path = deadlock;
 
-    let mut required_addons: Vec<&str> = Vec::new();
-    if req_mut.level == 2 {
-        required_addons.extend(["pak04_dir.vpk", "pak05_dir.vpk", "pak06_dir.vpk"]);
-        if req_mut.higher_brightness { required_addons.push("pak01_dir.vpk"); }
-        if req_mut.reduce_clutter { required_addons.push("pak02_dir.vpk"); }
-        if req_mut.better_breakables { required_addons.push("pak03_dir.vpk"); }
-    } else if req_mut.level >= 3 {
-        required_addons.push("pak31_dir.vpk");
-        if req_mut.hero_potato { required_addons.push("pak33_dir.vpk"); }
-        required_addons.extend(["pak04_dir.vpk", "pak05_dir.vpk", "pak06_dir.vpk"]);
-        if req_mut.higher_brightness { required_addons.push("pak01_dir.vpk"); }
-        if req_mut.reduce_clutter { required_addons.push("pak02_dir.vpk"); }
-        if req_mut.better_breakables { required_addons.push("pak03_dir.vpk"); }
-    }
-
-    if !required_addons.is_empty() {
-        crate::mod_cache::ensure_mods_cached(&required_addons, Some(&app)).await?;
-    }
-
+    // Outdated graphics addons have been removed; do not download or deploy any VPKs.
     let cache_dir = crate::mod_cache::get_cache_dir();
+    let _ = &app;
     let data_dir = settings::data_dir();
 
     tauri::async_runtime::spawn_blocking(move || {

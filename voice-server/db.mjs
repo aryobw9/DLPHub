@@ -1080,6 +1080,31 @@ export function createVoiceDb(dbPath) {
     db.exec("ALTER TABLE channels ADD COLUMN auto_expand_template TEXT NOT NULL DEFAULT '';");
   }
 
+  // One-time backfill: persist legacy hardcoded AUTO_LOBBY_GROUPS onto channel rows
+  // so Edit Channel reflects their real Auto-Expand state and admins can toggle them off.
+  const aeMigrated = db.prepare("SELECT value FROM server_config WHERE key = 'migrated_legacy_auto_expand_v1'").get();
+  if (!aeMigrated) {
+    const legacyGroups = [
+      { re: /^Lobby (\d+)$/i, tpl: 'Lobby {n}', min: 3 },
+      { re: /^High Rank (\d+)$/i, tpl: 'High Rank {n}', min: 1 },
+      { re: /^High Rank (\d+) \(Try Hard\)$/i, tpl: 'High Rank {n} (Try Hard)', min: 1 },
+      { re: /^Mid Rank (\d+)$/i, tpl: 'Mid Rank {n}', min: 1 },
+      { re: /^Mid Rank (\d+) \(Try Hard\)$/i, tpl: 'Mid Rank {n} (Try Hard)', min: 1 },
+      { re: /^Low Rank (\d+)$/i, tpl: 'Low Rank {n}', min: 1 },
+      { re: /^Low Rank (\d+) \(Try Hard\)$/i, tpl: 'Low Rank {n} (Try Hard)', min: 1 },
+      { re: /^•°• Voice (\d+) •°•$/, tpl: '•°• Voice {n} •°•', min: 3 },
+    ];
+    const mainVoices = db.prepare("SELECT id, name, auto_expand FROM channels WHERE server_id = 'main' AND kind = 'voice' AND is_temp = 0 AND is_temp_generator = 0").all();
+    const updAe = db.prepare('UPDATE channels SET auto_expand = 1, auto_expand_min = ?, auto_expand_template = ? WHERE id = ?');
+    for (const ch of mainVoices) {
+      if (ch.auto_expand) continue;
+      const nm = String(ch.name || '').trim();
+      const match = legacyGroups.find((g) => g.re.test(nm));
+      if (match) updAe.run(match.min, match.tpl, ch.id);
+    }
+    db.prepare("INSERT OR REPLACE INTO server_config (key, value) VALUES ('migrated_legacy_auto_expand_v1', '1')").run();
+  }
+
   // Safely migrate existing messages table for attachments
   const messageColumns = new Set(db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name));
   if (!messageColumns.has('attachments_json')) {

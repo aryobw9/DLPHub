@@ -18,6 +18,7 @@ const ALLOWLIST_FILES = [
   'ed25519.js',
   'voice-engine.js',
   'draw-engine.js',
+  'ui-motion.js',
   'studio-voice.js',
   'dsp-worklet.js',
   'rnnoise-worklet.js',
@@ -73,7 +74,7 @@ const uiHtml = fs.readFileSync(path.join(UI_DIR, 'index.html'), 'utf8');
 const webHtml = stripDesktopOnlyBlocks(uiHtml);
 
 // Fail fast if critical elements or inline handlers are broken
-for (const marker of ['id="ss-grid"', 'src="ed25519.js"', 'src="voice-engine.js"', 'src="draw-engine.js"', 'src="studio-voice.js"']) {
+for (const marker of ['id="ss-grid"', 'src="ed25519.js"', 'src="voice-engine.js"', 'src="draw-engine.js"', 'src="ui-motion.js"', 'src="studio-voice.js"']) {
   if (!webHtml.includes(marker)) {
     throw new Error(`Generated web HTML missing required marker: ${marker}`);
   }

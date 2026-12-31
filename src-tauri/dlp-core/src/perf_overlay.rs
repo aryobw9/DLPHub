@@ -619,37 +619,13 @@ pub fn apply_optimization_flow(
         }
     }
 
-    let (only, exclude) = if req.level == 1 {
-        // Level 1: Cpu Optimization (only gameinfo.gi) -> NO addons/mods
-        ("".to_string(), "pak01_dir.vpk,pak02_dir.vpk,pak03_dir.vpk,pak04_dir.vpk,pak05_dir.vpk,pak06_dir.vpk,pak31_dir.vpk,pak33_dir.vpk".to_string())
-    } else if req.level == 2 {
-        // Level 2: Cpu + Gpu Optimization (Level 2 mods: Essential Fixes, Anti Clutter, Doorman Fix)
-        let mut allowed = Vec::new();
-        allowed.push("pak04_dir.vpk");
-        allowed.push("pak05_dir.vpk");
-        allowed.push("pak06_dir.vpk");
-        if req.higher_brightness { allowed.push("pak01_dir.vpk"); }
-        if req.reduce_clutter { allowed.push("pak02_dir.vpk"); }
-        if req.better_breakables { allowed.push("pak03_dir.vpk"); }
-        let all = ["pak01_dir.vpk", "pak02_dir.vpk", "pak03_dir.vpk", "pak04_dir.vpk", "pak05_dir.vpk", "pak06_dir.vpk", "pak31_dir.vpk", "pak33_dir.vpk"];
-        let excluded: Vec<&str> = all.iter().copied().filter(|k| !allowed.contains(k)).collect();
-        (allowed.join(","), excluded.join(","))
-    } else {
-        // Level 3: Potato Mode (pak31 downscaled textures + optional pak33 hero potato + level 2 mods)
-        let mut allowed = vec!["pak31_dir.vpk", "pak04_dir.vpk", "pak05_dir.vpk", "pak06_dir.vpk"];
-        if req.hero_potato {
-            allowed.push("pak33_dir.vpk");
-        }
-        if req.higher_brightness { allowed.push("pak01_dir.vpk"); }
-        if req.reduce_clutter { allowed.push("pak02_dir.vpk"); }
-        if req.better_breakables { allowed.push("pak03_dir.vpk"); }
-        let all = ["pak01_dir.vpk", "pak02_dir.vpk", "pak03_dir.vpk", "pak04_dir.vpk", "pak05_dir.vpk", "pak06_dir.vpk", "pak31_dir.vpk", "pak33_dir.vpk"];
-        let excluded: Vec<&str> = all.iter().copied().filter(|k| !allowed.contains(k)).collect();
-        (allowed.join(","), excluded.join(","))
-    };
+    // All legacy graphics addons are outdated; exclude them so install_addons cleans up any owned copies.
+    let only = "".to_string();
+    let exclude = "pak01_dir.vpk,pak02_dir.vpk,pak03_dir.vpk,pak04_dir.vpk,pak05_dir.vpk,pak06_dir.vpk,pak31_dir.vpk,pak33_dir.vpk".to_string();
 
-    if addons_src.exists() {
-        let rep = crate::addons::install_addons(addons_src, &citadel.join("addons"), &only, &exclude)
+    let addons_dst = citadel.join("addons");
+    if addons_src.exists() || citadel.join("addons_manifest.txt").exists() {
+        let rep = crate::addons::install_addons(addons_src, &addons_dst, &only, &exclude)
             .map_err(|e| e.to_string())?;
         log.push(crate::install::StepLog {
             step: "addons".into(),
@@ -664,10 +640,10 @@ pub fn apply_optimization_flow(
     s.aspect_ratio_enabled = req.aspect_ratio_enabled;
     s.stop_cloth_anim = req.cloth_sim_stop;
     s.ragdoll_fade = req.ragdoll_fade;
-    s.better_breakables = req.better_breakables;
-    s.higher_brightness = req.higher_brightness;
-    s.reduce_clutter = req.reduce_clutter;
-    s.hero_potato = req.hero_potato;
+    s.better_breakables = false;
+    s.higher_brightness = false;
+    s.reduce_clutter = false;
+    s.hero_potato = false;
     crate::settings::save_to(data_dir, &s)
         .map_err(|e| format!("Failed saving settings: {e}"))?;
 
