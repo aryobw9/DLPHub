@@ -49,13 +49,14 @@ export function createHostTelemetrySampler({ iface = process.env.DLP_NET_IFACE |
   let prevStat = null;
   let prevNet = null;
   let prevTs = 0;
+  let pinnedIface = String(iface || '').trim();
 
   return function readMetrics() {
     const now = Date.now();
     let cpuPct = null;
     let txMbps = null;
     let memAvailMb = Math.round((os.freemem() / 1048576) * 10) / 10;
-    let detectedIface = iface || '';
+    let detectedIface = pinnedIface;
 
     try {
       const stat = parseProcStat(fs.readFileSync('/proc/stat', 'utf8'));
@@ -75,8 +76,9 @@ export function createHostTelemetrySampler({ iface = process.env.DLP_NET_IFACE |
     } catch {}
 
     try {
-      const net = parseProcNetDevTxBytes(fs.readFileSync('/proc/net/dev', 'utf8'), iface);
+      const net = parseProcNetDevTxBytes(fs.readFileSync('/proc/net/dev', 'utf8'), pinnedIface);
       if (net) {
+        if (!pinnedIface) pinnedIface = net.iface;
         detectedIface = net.iface;
         if (prevNet && prevNet.iface === net.iface && prevTs > 0 && now > prevTs) {
           const dBytes = net.txBytes - prevNet.txBytes;

@@ -355,6 +355,21 @@
       this.onScreenStats = opts.onScreenStats || (() => {});
       this.onSfuTokenRequest = opts.onSfuTokenRequest || (() => {});
       this.onDevicesChanged = opts.onDevicesChanged || (() => {});
+      this.onMicStatusChange = opts.onMicStatusChange || (() => {});
+      this.micStatus = 'idle'; // 'idle' | 'ok' | 'no_device' | 'denied' | 'busy' | 'insecure_context' | 'error'
+      this._micErrorDetail = '';
+      this._lastInputCount = null;
+      this._joinSeq = 0;
+      this._iceRefreshWaiters = [];
+      this._sfuTokenRefreshTimer = null;
+      this._audioCtxSinkId = '';
+      this._onUserGesture = () => this._unlockAudioPlayback();
+      if (typeof document !== 'undefined') {
+        try {
+          document.addEventListener('pointerdown', this._onUserGesture, { passive: true, capture: true });
+          document.addEventListener('keydown', this._onUserGesture, { passive: true, capture: true });
+        } catch {}
+      }
       this._audioSinkEl = null;
       this._lastPlaybackCheckAt = 0;
       this._lastAudioCtxTime = null;
@@ -371,6 +386,8 @@
         try { navigator.mediaDevices.addEventListener('devicechange', this._onDeviceChange); } catch {}
       }
       this.workletUrl = opts.workletUrl || './dsp-worklet.js';
+      this.vadGateWorkletUrl = opts.vadGateWorkletUrl || './vad-gate-worklet.js';
+      this.loopbackWorkletUrl = opts.loopbackWorkletUrl || './loopback-worklet.js';
       this.rnnoiseWorkletUrl = opts.rnnoiseWorkletUrl || './rnnoise-worklet.js';
       this.rnnoiseWasmUrl = opts.rnnoiseWasmUrl || './vendor/rnnoise.wasm';
       this._rnnoiseWorkletLoadedCtx = new WeakSet();
@@ -488,13 +505,16 @@
       // enable opts.screenSimulcast=true only if you want dual 720p+360p layers.
       this.settings.screenSimulcast = opts.screenSimulcast === true;
 
-      // Audio graph
+      // Audio graph (split RX playback context & TX capture context so mic rebuilds never interrupt remote voices)
       this.audioCtx = null;
+      this.captureCtx = null;
       this._workletLoadedCtx = new WeakSet();
+      this._vadGateWorkletLoadedCtx = new WeakSet();
       this.rawMicStream = null;
       this.micSource = null;
       this.highpass = null;
       this.workletNode = null;
+      this.vadGateNode = null;
       this.analyser = null;
       this.inputLimiter = null;
       this.outputLimiter = null;
@@ -505,8 +525,10 @@
       this.whisperGateGain = null;
       this.whisperDestNode = null;
       this.whisperStream = null;
+      this.testSource = null;
       this.testGain = null;
       this.testAudioEl = null;
+      this._testCtx = null;
 
       // Clipping detector state (v14)
       this._clipTimestamps = [];
@@ -583,6 +605,86 @@
       return next;
     }
 
+    hasLiveMic() {
+      return Boolean(
+        this.rawMicStream &&
+        this.processedStream &&
+        this.rawMicStream.getAudioTracks().some((t) => t.readyState === 'live')
+      );
+    }
+
+    _setMicStatus(status, detail = '') {
+      const nextStatus = status || 'idle';
+      const nextDetail = String(detail || '');
+      const changed = this.micStatus !== nextStatus || (nextStatus !== 'ok' && nextStatus !== 'idle' && this._micErrorDetail !== nextDetail);
+      this.micStatus = nextStatus;
+      this._micErrorDetail = nextDetail;
+      if (changed) {
+        try { this.onMicStatusChange(this.micStatus, this._micErrorDetail); } catch {}
+      }
+    }
+
+    _classifyMicError(err) {
+      const name = String(err?.name || '');
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') return 'denied';
+      if (name === 'NotFoundError' || name === 'DevicesNotFoundError') return 'no_device';
+      if (name === 'NotReadableError' || name === 'TrackStartError' || name === 'AbortError') return 'busy';
+      return 'error';
+    }
+
+    _canCtxSetSinkId() {
+      const Ctx = global.AudioContext || global.webkitAudioContext;
+      return Boolean(Ctx && typeof Ctx.prototype?.setSinkId === 'function');
+    }
+
+    _shouldUseElFallbackForSink() {
+      return Boolean(this.settings.outputDeviceId && !this._canCtxSetSinkId());
+    }
+
+    _unlockAudioPlayback() {
+      try {
+        if (this.audioCtx && this.audioCtx.state === 'suspended') {
+          this.audioCtx.resume().catch(() => {});
+        }
+        if (this.captureCtx && this.captureCtx.state === 'suspended') {
+          this.captureCtx.resume().catch(() => {});
+        }
+        if (this.sfuRoom && !this.sfuRoom.canPlaybackAudio) {
+          this.sfuRoom.startAudio?.().catch?.(() => {});
+        }
+        if (!this.deafened) {
+          for (const peer of this.peers.values()) {
+            if (peer.audioEl && peer.audioEl.paused && !peer.audioEl.muted) {
+              peer.audioEl.play().catch(() => {});
+            }
+          }
+          for (const peer of this.whisperPeers.values()) {
+            if (peer.direction === 'in' && peer.audioEl && peer.audioEl.paused && !peer.audioEl.muted) {
+              peer.audioEl.play().catch(() => {});
+            }
+          }
+          if (this.testAudioEl && this.testing && this.testAudioEl.paused) {
+            this.testAudioEl.play().catch(() => {});
+          }
+        }
+      } catch {}
+    }
+
+    async retryMic() {
+      this._deepfilterFailed = false;
+      this._rnnoiseFailed = false;
+      if (!this.inVoice && !this.testing && !this.whispering) {
+        const stream = await this._acquireMic();
+        const ok = this.hasLiveMic();
+        if (stream && !this.inVoice && !this.testing && !this.whispering) {
+          this._teardownMic();
+        }
+        return ok;
+      }
+      await this._reacquireMic(false);
+      return this.hasLiveMic();
+    }
+
     setIceServers(servers) {
       if (Array.isArray(servers) && servers.length) {
         this.iceServers = servers;
@@ -592,6 +694,28 @@
           }
         }
       }
+      if (this._iceRefreshWaiters.length) {
+        const waiters = this._iceRefreshWaiters.splice(0);
+        for (const resolve of waiters) {
+          try { resolve(); } catch {}
+        }
+      }
+    }
+
+    _waitForIceRefresh(timeoutMs = 1500) {
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          const idx = this._iceRefreshWaiters.indexOf(finish);
+          if (idx >= 0) this._iceRefreshWaiters.splice(idx, 1);
+          resolve();
+        };
+        const timer = setTimeout(finish, timeoutMs);
+        this._iceRefreshWaiters.push(finish);
+      });
     }
 
     _getLatencyHint() {
@@ -600,16 +724,24 @@
 
     _postWorkletParams() {
       const rawStrength = Number(this.settings.noiseStrength);
-      const nsStrength = Math.max(0, Math.min(1, Number.isFinite(rawStrength) ? rawStrength : 0.94));
+      const nsStrength = Math.max(0, Math.min(1, Number.isFinite(rawStrength) ? rawStrength : 0.45));
       const telemetry = Boolean(this._meterActive || this.testing);
-      if (this.workletNode && this._activeWorkletKind !== 'deepfilter') {
+      const vadOnly = this.settings.vadMode === 'hybrid';
+      if (this.workletNode) {
         try {
-          if (this._activeWorkletKind === 'rnnoise') {
+          if (this._activeWorkletKind === 'deepfilter') {
             this.workletNode.port.postMessage({
               type: 'params',
-              mix: nsStrength >= 0.9 ? 1.0 : Math.max(0.55, nsStrength),
+              telemetry,
+              vadOnly,
+            });
+          } else if (this._activeWorkletKind === 'rnnoise') {
+            this.workletNode.port.postMessage({
+              type: 'params',
+              mix: nsStrength >= 0.7 ? 1.0 : Math.max(0.55, nsStrength),
               heavyMode: nsStrength >= 0.9,
               telemetry,
+              vadOnly,
             });
           } else {
             this.workletNode.port.postMessage({
@@ -618,6 +750,8 @@
               typingAttenuation: Boolean(this.settings.typingAttenuation),
               typingStrength: 0.85,
               telemetry,
+              vadOnly,
+              postNeuralMode: false,
             });
           }
         } catch {}
@@ -630,9 +764,34 @@
             typingAttenuation: Boolean(this.settings.typingAttenuation),
             typingStrength: 0.85,
             telemetry: false,
+            vadOnly: false,
+            postNeuralMode: true,
           });
         } catch {}
       }
+    }
+
+    _postVadGateConfig() {
+      if (!this.vadGateNode) return;
+      try {
+        this.vadGateNode.port.postMessage({
+          type: 'config',
+          captureMode: this.settings.captureMode || 'vad',
+          vadMode: this.settings.vadMode || 'volume',
+          thresholdDb: Number(this.settings.thresholdDb),
+          muted: Boolean(this.muted || !this.hasLiveMic()),
+          micLocked: Boolean(this._isMicLocked()),
+          whispering: Boolean(this.whispering),
+          pttPressed: Boolean(this.pttPressed),
+          pttReleaseDelayEnabled: Boolean(this.settings.pttReleaseDelayEnabled),
+          pttReleaseDelayMs: Math.max(0, Math.min(5000, Number(this.settings.pttReleaseDelayMs) || 0)),
+          pttWithVad: Boolean(this.settings.pttWithVad),
+          inVoice: Boolean(this.inVoice),
+          testing: Boolean(this.testing),
+          meterActive: Boolean(this._meterActive),
+          vadProb: Number.isFinite(this._lastVadProb) ? this._lastVadProb : 1.0,
+        });
+      } catch {}
     }
 
     updateSettings(patch) {
@@ -716,11 +875,18 @@
       }
 
       if (this.highpass) {
-        this.highpass.frequency.value = this.settings.typingAttenuation ? 120 : 20;
+        this.highpass.frequency.value = this.settings.typingAttenuation ? 80 : 20;
       }
 
-      // Hot-update DSP worklet parameters immediately without tearing down mic
+      if (prevNsEngine !== this.settings.nsEngine || prevInput !== this.settings.inputDeviceId) {
+        this._deepfilterFailed = false;
+        this._rnnoiseFailed = false;
+        this._lastVadProb = 1.0;
+      }
+
+      // Hot-update DSP worklet and VAD gate parameters immediately without tearing down mic
       this._postWorkletParams();
+      this._postVadGateConfig();
 
       if (prevOut !== this.settings.outputDeviceId) {
         this._applyOutputDevice();
@@ -729,12 +895,20 @@
 
       const needWorklet = this.settings.nsEngine === 'deepfilter' || this.settings.nsEngine === 'rnnoise' || this.settings.nsEngine === 'dlp_spectral' || Boolean(this.settings.typingAttenuation);
       const profileChanged = prevProfile !== this.settings.captureModeProfile;
-      if (
+      const inputChanged = prevInput !== this.settings.inputDeviceId;
+      const typingNodeMismatch = this.settings.nsEngine === 'rnnoise' && Boolean(this.settings.typingAttenuation) !== Boolean(this._clickSuppressorNode);
+
+      if ((this.inVoice || this.testing) && inputChanged) {
+        if (profileChanged) {
+          this._lastCaptureProfile = this.settings.captureModeProfile;
+        }
+        this._reacquireMic(profileChanged);
+      } else if (
         this.rawMicStream &&
-        (prevInput !== this.settings.inputDeviceId ||
-          prevNsEngine !== this.settings.nsEngine ||
+        (prevNsEngine !== this.settings.nsEngine ||
           prevEc !== this.settings.echoCancellation ||
           profileChanged ||
+          typingNodeMismatch ||
           (!this.workletNode && needWorklet))
       ) {
         if (profileChanged) {
@@ -749,6 +923,7 @@
     setMeterActive(active) {
       this._meterActive = Boolean(active);
       this._postWorkletParams();
+      this._postVadGateConfig();
       if (this._meterActive && (this.inVoice || this.testing || this.whispering)) {
         this._ensureLoop();
       }
@@ -785,6 +960,7 @@
       }
 
       this._applyOutputVolumes();
+      this._postVadGateConfig();
       this.onStateChange(this._statePayload());
     }
 
@@ -793,6 +969,7 @@
       if (!wantMuted && this._isMicLocked()) {
         this.muted = true;
         this._applyGate(0);
+        this._postVadGateConfig();
         this.onStateChange(this._statePayload());
         return;
       }
@@ -802,6 +979,7 @@
         this.onSpeakingChange(false);
       }
       this._applyGate(this.muted ? 0 : (this.whispering ? 1 : null));
+      this._postVadGateConfig();
       this.onStateChange(this._statePayload());
     }
 
@@ -811,6 +989,7 @@
         this.deafened = true;
         this.muted = true;
         this._applyOutputVolumes();
+        this._postVadGateConfig();
         this.onStateChange(this._statePayload());
         return;
       }
@@ -826,6 +1005,7 @@
         this.muted = true;
       }
       this._applyOutputVolumes();
+      this._postVadGateConfig();
       this.onStateChange(this._statePayload());
     }
 
@@ -835,6 +1015,7 @@
         this._lastPttReleaseAt = performance.now();
       }
       this.pttPressed = next;
+      this._postVadGateConfig();
     }
 
     setPeerVolume(uid, volume01to200) {
@@ -956,22 +1137,29 @@
             }
           }
 
+          const prevInputCount = this._lastInputCount ?? inputs.length;
+          this._lastInputCount = inputs.length;
+          const newInputAppeared = inputs.length > prevInputCount;
+
           const activeTracks = this.rawMicStream?.getAudioTracks?.() || [];
           const micDead = Boolean(
             this.rawMicStream && !activeTracks.some((t) => t.readyState === 'live' && !t.muted)
           );
           const ctxStalled = await this._isAudioCtxStalled();
           const outputNeedsRebuild = outputLost || outputRestored || defaultOutputChanged || ctxStalled;
-          const inputNeedsRebuild = inputLost || inputRestored || defaultInputChanged || micDead || !this.rawMicStream;
+          const inputNeedsRebuild = this.rawMicStream
+            ? (inputLost || inputRestored || defaultInputChanged || micDead)
+            : ((newInputAppeared || inputRestored) && this.micStatus !== 'denied');
 
           if (this.inVoice || this.testing || this.whispering) {
             if (outputNeedsRebuild) {
-              // Recreate AudioContext so Chromium rebinds to the live WASAPI endpoint instead of staying frozen.
-              await this._reacquireMic(true).catch(() => {});
+              // Recreate ONLY playback AudioContext so Chromium rebinds to the live WASAPI endpoint without killing mic capture.
+              await this._reacquirePlaybackCtx().catch(() => {});
               await this._applyOutputDevice();
-            } else if (inputNeedsRebuild) {
+            }
+            if (inputNeedsRebuild) {
               await this._reacquireMic(false).catch(() => {});
-            } else {
+            } else if (!outputNeedsRebuild) {
               await this._applyOutputDevice();
             }
           } else if (this.audioCtx && outputNeedsRebuild) {
@@ -979,6 +1167,7 @@
             try { this.outputLimiter?.disconnect(); } catch {}
             this.outputLimiter = null;
             this._outputLimiterCtx = null;
+            this._audioCtxSinkId = '';
             try { await this.audioCtx.close(); } catch {}
             this.audioCtx = null;
             this._lastAudioCtxTime = null;
@@ -1073,15 +1262,22 @@
           const src = ctx.createMediaStreamSource(stream);
           const an = ctx.createAnalyser();
           an.fftSize = 512;
-          const gn = ctx.createGain();
-          gn.gain.value = this.deafened ? 0 : (this.peerVolumes.get(uid) ?? 1.0) * this.settings.outputVolume;
           src.connect(an);
-          an.connect(gn);
-          gn.connect(limiter);
-          audioEl.volume = 0;
           peer.sourceNode = src;
           peer.analyser = an;
-          peer.gainNode = gn;
+          if (this._shouldUseElFallbackForSink()) {
+            // AudioContext.setSinkId unavailable for custom output device: route audible output via audioEl
+            const target = this.deafened ? 0 : (this.peerVolumes.get(uid) ?? 1.0) * this.settings.outputVolume;
+            audioEl.volume = Math.max(0, Math.min(1, target));
+            peer.gainNode = null;
+          } else {
+            const gn = ctx.createGain();
+            gn.gain.value = this.deafened ? 0 : (this.peerVolumes.get(uid) ?? 1.0) * this.settings.outputVolume;
+            an.connect(gn);
+            gn.connect(limiter);
+            audioEl.volume = 0;
+            peer.gainNode = gn;
+          }
         }
       } catch {
         audioEl.volume = 1;
@@ -1150,7 +1346,7 @@
               source: lk.Track.Source.Microphone,
               dtx: !isMusic,
               red: !isMusic,
-              audioBitrate: bitrate,
+              audioPreset: { maxBitrate: bitrate },
             }),
             8000
           );
@@ -1191,8 +1387,8 @@
             source: lk.Track.Source.ScreenShare,
             simulcast: useSimulcast,
             videoEncoding: { maxBitrate: maxKbps * 1000, maxFramerate: fps },
-            screenShareSimulcastLayers: useSimulcast
-              ? [{ width: 640, height: 360, fps: Math.min(15, fps), bitrate: 250_000 }]
+            screenShareSimulcastLayers: (useSimulcast && lk.VideoPreset)
+              ? [new lk.VideoPreset(640, 360, 250_000, Math.min(15, fps))]
               : [],
           });
           if (pub) this._sfuScreenPubs.push(pub);
@@ -1207,7 +1403,7 @@
             source: lk.Track.Source.ScreenShareAudio,
             dtx: true,
             red: true,
-            audioBitrate: 48000,
+            audioPreset: { maxBitrate: 48000 },
           });
           if (pub) this._sfuScreenPubs.push(pub);
         } catch {}
@@ -1226,15 +1422,25 @@
       }
     }
 
+    _scheduleSfuTokenRefresh(ttlSec) {
+      if (this._sfuTokenRefreshTimer) {
+        clearTimeout(this._sfuTokenRefreshTimer);
+        this._sfuTokenRefreshTimer = null;
+      }
+      if (!this.inVoice || this.topologyInfo?.topology !== 'sfu' || !this._sfuConnected) return;
+      const ttl = Math.max(60, Number(ttlSec) || Number(this.topologyInfo?.ttl_sec) || 600);
+      const delayMs = Math.max(60_000, Math.round(ttl * 0.7 * 1000));
+      this._sfuTokenRefreshTimer = setTimeout(() => {
+        this._sfuTokenRefreshTimer = null;
+        if (this.inVoice && this._sfuConnected && this.topologyInfo?.topology === 'sfu') {
+          this.onSfuTokenRequest();
+        }
+      }, delayMs);
+    }
+
     _scheduleSfuReconnect() {
       if (!this.inVoice || this.topologyInfo?.topology !== 'sfu' || !this._sfuLib()) return;
       if (this._sfuReconnectTimer) return;
-      if (this._sfuReconnectAttempts >= 5) {
-        console.warn('[VoiceEngine] SFU reconnect limit reached, falling back to mesh');
-        this._sfuReconnectAttempts = 0;
-        this.setTopology({ topology: 'mesh' });
-        return;
-      }
       const delays = [1000, 2000, 4000, 8000, 15000];
       const delayMs = delays[Math.min(this._sfuReconnectAttempts, delays.length - 1)];
       this._sfuReconnectAttempts += 1;
@@ -1439,6 +1645,7 @@
           this._sfuReconnectTimer = null;
         }
         this._activeTopology = 'sfu';
+        this._scheduleSfuTokenRefresh(info.ttl_sec ?? this.topologyInfo?.ttl_sec);
         try { await room.startAudio?.(); } catch {}
         syncRemoteParticipants();
         if (this.processedStream) {
@@ -1479,6 +1686,10 @@
         clearTimeout(this._sfuReconnectTimer);
         this._sfuReconnectTimer = null;
       }
+      if (this._sfuTokenRefreshTimer) {
+        clearTimeout(this._sfuTokenRefreshTimer);
+        this._sfuTokenRefreshTimer = null;
+      }
       this._sfuMicPub = null;
       this._sfuMicPublishPromise = null;
       this._sfuMicPublishRoom = null;
@@ -1503,8 +1714,12 @@
     setSfuToken(info) {
       if (!info?.sfu_url || !info?.sfu_token) return;
       this.topologyInfo = { ...this.topologyInfo, ...info };
-      if (this.inVoice && this.topologyInfo?.topology === 'sfu' && !this._sfuConnected) {
-        this._connectSfu(this.topologyInfo);
+      if (this.inVoice && this.topologyInfo?.topology === 'sfu') {
+        if (this._sfuConnected) {
+          this._scheduleSfuTokenRefresh(info.ttl_sec ?? this.topologyInfo?.ttl_sec);
+        } else {
+          this._connectSfu(this.topologyInfo);
+        }
       }
     }
 
@@ -1557,11 +1772,9 @@
       if (!Number.isFinite(num)) return;
       const clamped = Math.round(Math.max(24000, Math.min(128000, num)));
       this.settings.bitrateBps = clamped;
-      for (const peer of this.peers.values()) {
-        if (!peer.pc) continue;
+      const applyToSender = async (sender) => {
+        if (!sender || !sender.track || sender.track.kind !== 'audio') return;
         try {
-          const sender = peer.pc.getSenders().find((s) => s.track && s.track.kind === 'audio');
-          if (!sender) continue;
           const params = sender.getParameters() || {};
           if (!Array.isArray(params.encodings) || params.encodings.length === 0) {
             params.encodings = [{}];
@@ -1569,10 +1782,23 @@
           params.encodings[0].maxBitrate = clamped;
           await sender.setParameters(params);
         } catch {}
+      };
+      if (this.isSfuActive() && this.sfuRoom) {
+        const pubPc = this.sfuRoom.engine?.pcManager?.publisher?.pc;
+        if (pubPc) {
+          for (const sender of pubPc.getSenders()) {
+            await applyToSender(sender);
+          }
+        }
+      }
+      for (const peer of this.peers.values()) {
+        if (!peer.pc) continue;
+        const sender = peer.pc.getSenders().find((s) => s.track && s.track.kind === 'audio');
+        await applyToSender(sender);
       }
     }
 
-    playCue(name) {
+    async playCue(name) {
       try {
         if (!this.settings.uiSounds) return;
         const baseVol = Math.max(0, Math.min(1, Number(this.settings.uiSoundVolume ?? 0.35)));
@@ -1582,16 +1808,9 @@
         if (this.deafened && isRemote) return;
         const vol = this.deafened ? baseVol * 0.7 : baseVol;
 
-        const Ctx = global.AudioContext || global.webkitAudioContext;
-        if (!Ctx) return;
-        if (!this.audioCtx) {
-          this.audioCtx = new Ctx({ sampleRate: 48000, latencyHint: this._getLatencyHint() });
-          this._lastCaptureProfile = this.settings.captureModeProfile;
-        }
-        const ctx = this.audioCtx;
-        if (ctx.state === 'suspended') {
-          ctx.resume().catch(() => {});
-        }
+        const ctx = await this._ensureAudioCtx();
+        if (!ctx) return;
+        const dest = this._ensureOutputLimiter(ctx) || ctx.destination;
         const now = ctx.currentTime;
 
         const tone = (freqStart, freqEnd, startOffset, durationSec, type = 'sine', gainScale = 1.0) => {
@@ -1609,7 +1828,7 @@
           gain.gain.exponentialRampToValueAtTime(peak, t0 + Math.min(0.012, durationSec * 0.25));
           gain.gain.exponentialRampToValueAtTime(0.0001, t1);
           osc.connect(gain);
-          gain.connect(ctx.destination);
+          gain.connect(dest);
           osc.start(t0);
           osc.stop(t1 + 0.01);
         };
@@ -1908,17 +2127,152 @@
         const Ctx = global.AudioContext || global.webkitAudioContext;
         if (!Ctx) return null;
         this.audioCtx = new Ctx({ sampleRate: 48000, latencyHint: this._getLatencyHint() });
-        this._lastCaptureProfile = this.settings.captureModeProfile;
+        this._audioCtxSinkId = '';
         this._lastAudioCtxTime = null;
         created = true;
       }
-      if (created && this.settings.outputDeviceId && typeof this.audioCtx.setSinkId === 'function') {
-        try { await this.audioCtx.setSinkId(this.settings.outputDeviceId); } catch {}
+      const wantSink = this.settings.outputDeviceId || '';
+      if (typeof this.audioCtx.setSinkId === 'function' && (created ? wantSink : wantSink !== this._audioCtxSinkId)) {
+        try {
+          await this.audioCtx.setSinkId(wantSink);
+          this._audioCtxSinkId = wantSink;
+        } catch {}
       }
       if (this.audioCtx.state === 'suspended') {
         try { await this.audioCtx.resume(); } catch {}
       }
       return this.audioCtx;
+    }
+
+    async _ensureCaptureCtx() {
+      if (!this.captureCtx || this.captureCtx.state === 'closed') {
+        const Ctx = global.AudioContext || global.webkitAudioContext;
+        if (!Ctx) return null;
+        this.captureCtx = new Ctx({ sampleRate: 48000, latencyHint: this._getLatencyHint() });
+        this._lastCaptureProfile = this.settings.captureModeProfile;
+      }
+      if (this.captureCtx.state === 'suspended') {
+        try { await this.captureCtx.resume(); } catch {}
+      }
+      return this.captureCtx;
+    }
+
+    _disconnectTestPlayback() {
+      try { this.testSource?.disconnect(); } catch {}
+      try { this.testGain?.disconnect(); } catch {}
+      this.testSource = null;
+      this.testGain = null;
+      this._testCtx = null;
+      if (this.testAudioEl) {
+        try { this.testAudioEl.pause(); } catch {}
+        try { this.testAudioEl.srcObject = null; } catch {}
+        try { this.testAudioEl.remove?.(); } catch {}
+        this.testAudioEl = null;
+      }
+    }
+
+    async _syncTestPlayback() {
+      this._disconnectTestPlayback();
+      if (!this.testing || !this.processedStream) return;
+      const vol = this.deafened ? 0 : Math.max(0, Math.min(2, Number(this.settings.outputVolume ?? 1.0)));
+      if (this._shouldUseElFallbackForSink()) {
+        const el = new Audio();
+        el.autoplay = true;
+        el.playsInline = true;
+        el.srcObject = this.processedStream;
+        el.muted = this.deafened;
+        el.volume = Math.max(0, Math.min(1, vol));
+        const sink = this._getAudioSinkEl();
+        if (sink) sink.appendChild(el);
+        if (typeof el.setSinkId === 'function' && this.settings.outputDeviceId) {
+          try { await el.setSinkId(this.settings.outputDeviceId); } catch {}
+        }
+        el.play().catch(() => {});
+        this.testAudioEl = el;
+        return;
+      }
+      const rxCtx = await this._ensureAudioCtx();
+      if (!rxCtx || !this.testing || !this.processedStream) return;
+      try {
+        const limiter = this._ensureOutputLimiter(rxCtx) || rxCtx.destination;
+        const src = rxCtx.createMediaStreamSource(this.processedStream);
+        const gn = rxCtx.createGain();
+        gn.gain.value = vol;
+        src.connect(gn);
+        gn.connect(limiter);
+        this.testSource = src;
+        this.testGain = gn;
+        this._testCtx = rxCtx;
+      } catch {}
+    }
+
+    async _reacquirePlaybackCtx() {
+      for (const peer of this.peers.values()) {
+        try { peer.sourceNode?.disconnect(); } catch {}
+        try { peer.analyser?.disconnect(); } catch {}
+        try { peer.gainNode?.disconnect(); } catch {}
+        peer.sourceNode = null;
+        peer.analyser = null;
+        peer.gainNode = null;
+      }
+      for (const peer of this.whisperPeers.values()) {
+        try { peer.sourceNode?.disconnect(); } catch {}
+        try { peer.analyser?.disconnect(); } catch {}
+        try { peer.gainNode?.disconnect(); } catch {}
+        peer.sourceNode = null;
+        peer.analyser = null;
+        peer.gainNode = null;
+      }
+      this._disconnectTestPlayback();
+      try { this.outputLimiter?.disconnect(); } catch {}
+      this.outputLimiter = null;
+      this._outputLimiterCtx = null;
+      this._audioCtxSinkId = '';
+      if (this.audioCtx) {
+        try { await this.audioCtx.close(); } catch {}
+        this.audioCtx = null;
+      }
+      this._lastAudioCtxTime = null;
+      const ctx = await this._ensureAudioCtx();
+      if (!ctx) return;
+      const limiter = this._ensureOutputLimiter(ctx);
+      const useElFallback = this._shouldUseElFallbackForSink();
+      const reattach = (peer) => {
+        if (!peer.remoteStream || !limiter) return;
+        try {
+          const src = ctx.createMediaStreamSource(peer.remoteStream);
+          const an = ctx.createAnalyser();
+          an.fftSize = 512;
+          src.connect(an);
+          peer.sourceNode = src;
+          peer.analyser = an;
+          if (useElFallback) {
+            const target = this.deafened ? 0 : (this.peerVolumes.get(peer.uid) ?? 1.0) * this.settings.outputVolume;
+            if (peer.audioEl) peer.audioEl.volume = Math.max(0, Math.min(1, target));
+            peer.gainNode = null;
+          } else {
+            const gn = ctx.createGain();
+            gn.gain.value = this.deafened ? 0 : (this.peerVolumes.get(peer.uid) ?? 1.0) * this.settings.outputVolume;
+            an.connect(gn);
+            gn.connect(limiter);
+            if (peer.audioEl) peer.audioEl.volume = 0;
+            peer.gainNode = gn;
+          }
+        } catch {
+          if (peer.audioEl) {
+            const target = this.deafened ? 0 : (this.peerVolumes.get(peer.uid) ?? 1.0) * this.settings.outputVolume;
+            peer.audioEl.volume = Math.max(0, Math.min(1, target));
+          }
+        }
+      };
+      for (const peer of this.peers.values()) reattach(peer);
+      for (const peer of this.whisperPeers.values()) {
+        if (peer.direction === 'in') reattach(peer);
+      }
+      if (this.testing) {
+        await this._syncTestPlayback();
+      }
+      this._applyOutputVolumes();
     }
 
     _ensureOutputLimiter(ctx) {
@@ -1939,348 +2293,406 @@
     }
 
     async _acquireMic() {
-      return this._runMicLocked(async () => {
-        if (!navigator.mediaDevices?.getUserMedia) return null;
-        // Tear down any previous mic graph (e.g. from Begin Test) so we never leak duplicate WASAPI handles.
+      return this._runMicLocked(() => this._acquireMicUnlocked());
+    }
+
+    async _acquireMicUnlocked() {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        this._setMicStatus('insecure_context', 'Microphone API unavailable (requires HTTPS or localhost).');
+        return null;
+      }
+      // Pre-check available audio inputs so no-mic users join instantly without a browser error delay.
+      let inputs = [];
+      try {
+        const devs = await this.listDevices();
+        inputs = devs.inputs || [];
+        this._lastInputCount = inputs.length;
+      } catch {}
+      if (inputs.length === 0) {
         if (this.rawMicStream || this.destNode) {
           this._teardownMic();
         }
-        const ctx = await this._ensureAudioCtx();
-        if (!ctx) return null;
+        this._setMicStatus('no_device', 'No microphone detected.');
+        return null;
+      }
 
-        const wantEngine = this.settings.nsEngine || (this.settings.noiseSuppression ? 'webrtc' : 'none');
-        let nsEngine = (wantEngine === 'deepfilter' && this._deepfilterFailed) ? 'rnnoise' : wantEngine;
-        if (nsEngine === 'rnnoise' && this._rnnoiseFailed) nsEngine = 'dlp_spectral';
-        const useWebRtcNs = nsEngine === 'webrtc';
+      // Tear down any previous mic graph (e.g. from Begin Test) so we never leak duplicate WASAPI handles.
+      if (this.rawMicStream || this.destNode) {
+        this._teardownMic();
+      }
+      const ctx = await this._ensureCaptureCtx();
+      if (!ctx) {
+        this._setMicStatus('error', 'AudioContext unavailable.');
+        return null;
+      }
 
-        const audioConstraints = {
-          echoCancellation: Boolean(this.settings.echoCancellation),
-          noiseSuppression: useWebRtcNs,
-          autoGainControl: Boolean(this.settings.autoGainControl),
-          sampleRate: 48000,
-          channelCount: 1,
-        };
-        if (this.settings.inputDeviceId) {
-          audioConstraints.deviceId = { exact: this.settings.inputDeviceId };
-        }
+      const wantEngine = this.settings.nsEngine || (this.settings.noiseSuppression ? 'webrtc' : 'none');
+      let nsEngine = (wantEngine === 'deepfilter' && this._deepfilterFailed) ? 'rnnoise' : wantEngine;
+      if (nsEngine === 'rnnoise' && this._rnnoiseFailed) nsEngine = 'dlp_spectral';
+      const useWebRtcNs = nsEngine === 'webrtc';
 
-        try {
-          this.rawMicStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
-        } catch (err) {
-          // If the saved deviceId was unplugged or changed after reboot, automatically fall back to system default mic.
-          if (audioConstraints.deviceId) {
-            console.warn('[VoiceEngine] Saved microphone unavailable, falling back to default:', err?.message || err);
-            delete audioConstraints.deviceId;
-            this.settings.inputDeviceId = '';
-            try {
-              this.rawMicStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
-              this.listDevices().then((devs) => {
-                this.onDevicesChanged({ ...devs, inputDeviceId: '', outputDeviceId: this.settings.outputDeviceId, inputLost: true, outputLost: false });
-              }).catch(() => {});
-            } catch (err2) {
-              console.warn('[VoiceEngine] Default microphone unavailable — listen-only mode:', err2?.message || err2);
-              this.rawMicStream = null;
-              return null;
-            }
-          } else {
-            console.warn('[VoiceEngine] Microphone unavailable — listen-only mode:', err?.message || err);
+      const audioConstraints = {
+        echoCancellation: Boolean(this.settings.echoCancellation),
+        noiseSuppression: useWebRtcNs,
+        autoGainControl: Boolean(this.settings.autoGainControl),
+        sampleRate: 48000,
+        channelCount: 1,
+      };
+      if (this.settings.inputDeviceId) {
+        audioConstraints.deviceId = { exact: this.settings.inputDeviceId };
+      }
+
+      try {
+        this.rawMicStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
+      } catch (err) {
+        const cls = this._classifyMicError(err);
+        // If the saved deviceId was unplugged or changed after reboot, automatically fall back to system default mic.
+        if (audioConstraints.deviceId && cls !== 'denied') {
+          console.warn('[VoiceEngine] Saved microphone unavailable, falling back to default:', err?.message || err);
+          delete audioConstraints.deviceId;
+          this.settings.inputDeviceId = '';
+          try {
+            this.rawMicStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
+            this.listDevices().then((devs) => {
+              this.onDevicesChanged({ ...devs, inputDeviceId: '', outputDeviceId: this.settings.outputDeviceId, inputLost: true, outputLost: false });
+            }).catch(() => {});
+          } catch (err2) {
+            const cls2 = this._classifyMicError(err2);
+            console.warn('[VoiceEngine] Default microphone unavailable — listen-only mode:', err2?.message || err2);
             this.rawMicStream = null;
+            this._setMicStatus(cls2, err2?.message || '');
             return null;
           }
+        } else {
+          console.warn('[VoiceEngine] Microphone unavailable — listen-only mode:', err?.message || err);
+          this.rawMicStream = null;
+          this._setMicStatus(cls, err?.message || '');
+          return null;
         }
+      }
 
-        const capturedTrack = this.rawMicStream.getAudioTracks()[0];
-        if (capturedTrack) {
-          const capturedStream = this.rawMicStream;
-          capturedTrack.addEventListener('ended', () => {
-            if (this.rawMicStream === capturedStream && (this.inVoice || this.testing || this.whispering)) {
-              setTimeout(() => {
-                if (this.rawMicStream === capturedStream && (this.inVoice || this.testing || this.whispering)) {
+      const capturedTrack = this.rawMicStream.getAudioTracks()[0];
+      if (capturedTrack) {
+        const capturedStream = this.rawMicStream;
+        capturedTrack.addEventListener('ended', () => {
+          if (this.rawMicStream === capturedStream && (this.inVoice || this.testing || this.whispering)) {
+            setTimeout(() => {
+              if (this.rawMicStream === capturedStream && (this.inVoice || this.testing || this.whispering)) {
+                this._reacquireMic(false).catch(() => {});
+              }
+            }, 300);
+          }
+        }, { once: true });
+      }
+
+      this.micSource = ctx.createMediaStreamSource(this.rawMicStream);
+      this.highpass = ctx.createBiquadFilter();
+      this.highpass.type = 'highpass';
+      this.highpass.frequency.value = this.settings.typingAttenuation ? 80 : 20;
+
+      this.workletNode = null;
+      this._clickSuppressorNode = null;
+      this._activeWorkletKind = null;
+      const needDeepFilter = nsEngine === 'deepfilter';
+      const needSpectralWorklet = nsEngine === 'dlp_spectral' || (nsEngine === 'rnnoise' && Boolean(this.settings.typingAttenuation));
+      const needRnnoise = nsEngine === 'rnnoise';
+      if (needDeepFilter || needRnnoise || needSpectralWorklet) {
+        let loadedNeural = false;
+        if (needDeepFilter) {
+          try {
+            if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') {
+              throw new Error('AudioWorklet unavailable');
+            }
+            if (Math.abs(ctx.sampleRate - 48000) > 1) {
+              throw new Error(`Unsupported sampleRate ${ctx.sampleRate} Hz`);
+            }
+            if (!this._deepfilterWasmModule || !this._deepfilterModelBytes) {
+              const [wRes, mRes] = await Promise.all([
+                fetch(this.deepfilterWasmUrl),
+                fetch(this.deepfilterModelUrl),
+              ]);
+              if (!wRes.ok) throw new Error(`DF wasm HTTP ${wRes.status}`);
+              if (!mRes.ok) throw new Error(`DF model HTTP ${mRes.status}`);
+              const [wasmBytes, modelBytes] = await Promise.all([
+                wRes.arrayBuffer(),
+                mRes.arrayBuffer(),
+              ]);
+              this._deepfilterWasmModule = await WebAssembly.compile(wasmBytes);
+              this._deepfilterModelBytes = modelBytes;
+            }
+            if (!this._deepfilterWorkletLoadedCtx.has(ctx)) {
+              await ctx.audioWorklet.addModule(this.deepfilterWorkletUrl);
+              this._deepfilterWorkletLoadedCtx.add(ctx);
+            }
+            const node = new AudioWorkletNode(ctx, 'workadventure-deepfilternet', {
+              numberOfInputs: 1,
+              numberOfOutputs: 1,
+              outputChannelCount: [1],
+              channelCount: 1,
+              channelCountMode: 'explicit',
+              processorOptions: {
+                wasmModule: this._deepfilterWasmModule,
+                modelBytes: this._deepfilterModelBytes.slice(0),
+                // 30 dB cap crushes fans/keyboards/static without chopping soft syllables.
+                speechAttenuationDb: 30,
+                bypassUntilReady: true,
+                maxLoad: 0.85,
+              },
+            });
+            node.port.onmessage = (ev) => {
+              const data = ev && ev.data;
+              if (!data) return;
+              if (data.type === 'dsp_stats') {
+                const prob = Number.isFinite(data.vadProb) ? data.vadProb : (Number.isFinite(data.speechProb) ? data.speechProb : null);
+                if (prob !== null) {
+                  this._lastVadProb = prob;
+                  this._postVadGateConfig();
+                }
+                this.onDspStats(data);
+              } else if (data.type === 'ready') {
+                this._postWorkletParams();
+              } else if (data.type === 'error' || data.type === 'overload') {
+                console.warn(`[VoiceEngine] DeepFilterNet3 ${data.type} — falling back to RNNoise:`, data.message || data.load);
+                if (!this._deepfilterFailed) {
+                  this._deepfilterFailed = true;
                   this._reacquireMic(false).catch(() => {});
                 }
-              }, 300);
-            }
-          }, { once: true });
-        }
-
-        this.micSource = ctx.createMediaStreamSource(this.rawMicStream);
-        this.highpass = ctx.createBiquadFilter();
-        this.highpass.type = 'highpass';
-        this.highpass.frequency.value = this.settings.typingAttenuation ? 120 : 20;
-
-        this.workletNode = null;
-        this._clickSuppressorNode = null;
-        this._activeWorkletKind = null;
-        const needDeepFilter = nsEngine === 'deepfilter';
-        const needSpectralWorklet = nsEngine === 'dlp_spectral' || Boolean(this.settings.typingAttenuation);
-        const needRnnoise = nsEngine === 'rnnoise';
-        if (needDeepFilter || needRnnoise || needSpectralWorklet) {
-          let loadedNeural = false;
-          if (needDeepFilter) {
-            try {
-              if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') {
-                throw new Error('AudioWorklet unavailable');
               }
-              if (Math.abs(ctx.sampleRate - 48000) > 1) {
-                throw new Error(`Unsupported sampleRate ${ctx.sampleRate} Hz`);
-              }
-              if (!this._deepfilterWasmModule || !this._deepfilterModelBytes) {
-                const [wRes, mRes] = await Promise.all([
-                  fetch(this.deepfilterWasmUrl),
-                  fetch(this.deepfilterModelUrl),
-                ]);
-                if (!wRes.ok) throw new Error(`DF wasm HTTP ${wRes.status}`);
-                if (!mRes.ok) throw new Error(`DF model HTTP ${mRes.status}`);
-                const [wasmBytes, modelBytes] = await Promise.all([
-                  wRes.arrayBuffer(),
-                  mRes.arrayBuffer(),
-                ]);
-                this._deepfilterWasmModule = await WebAssembly.compile(wasmBytes);
-                this._deepfilterModelBytes = modelBytes;
-              }
-              if (!this._deepfilterWorkletLoadedCtx.has(ctx)) {
-                await ctx.audioWorklet.addModule(this.deepfilterWorkletUrl);
-                this._deepfilterWorkletLoadedCtx.add(ctx);
-              }
-              const node = new AudioWorkletNode(ctx, 'workadventure-deepfilternet', {
-                numberOfInputs: 1,
-                numberOfOutputs: 1,
-                outputChannelCount: [1],
-                channelCount: 1,
-                channelCountMode: 'explicit',
-                processorOptions: {
-                  wasmModule: this._deepfilterWasmModule,
-                  modelBytes: this._deepfilterModelBytes.slice(0),
-                  // 30 dB cap crushes fans/keyboards/static without chopping soft syllables.
-                  speechAttenuationDb: 30,
-                  bypassUntilReady: true,
-                  maxLoad: 0.85,
-                },
-              });
-              node.port.onmessage = (ev) => {
-                const data = ev && ev.data;
-                if (!data) return;
-                if (data.type === 'error' || data.type === 'overload') {
-                  console.warn(`[VoiceEngine] DeepFilterNet3 ${data.type} — falling back to RNNoise:`, data.message || data.load);
-                  if (!this._deepfilterFailed) {
-                    this._deepfilterFailed = true;
-                    this._reacquireMic(false).catch(() => {});
-                  }
-                }
-              };
-              this.workletNode = node;
-              this._activeWorkletKind = 'deepfilter';
-              loadedNeural = true;
-            } catch (err) {
-              console.warn('[VoiceEngine] DeepFilterNet3 fallback to RNNoise:', err?.message || err);
-              this._deepfilterFailed = true;
-            }
+            };
+            this.workletNode = node;
+            this._activeWorkletKind = 'deepfilter';
+            loadedNeural = true;
+          } catch (err) {
+            console.warn('[VoiceEngine] DeepFilterNet3 fallback to RNNoise:', err?.message || err);
+            this._deepfilterFailed = true;
           }
-          if (!loadedNeural && (needRnnoise || needDeepFilter) && !this._rnnoiseFailed) {
-            try {
-              if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') {
-                throw new Error('AudioWorklet unavailable');
+        }
+        if (!loadedNeural && (needRnnoise || needDeepFilter) && !this._rnnoiseFailed) {
+          try {
+            if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') {
+              throw new Error('AudioWorklet unavailable');
+            }
+            if (Math.abs(ctx.sampleRate - 48000) > 1) {
+              throw new Error(`Unsupported sampleRate ${ctx.sampleRate} Hz`);
+            }
+            if (!this._rnnoiseWasmBytes) {
+              const res = await fetch(this.rnnoiseWasmUrl);
+              if (!res.ok) throw new Error(`HTTP ${res.status}`);
+              this._rnnoiseWasmBytes = await res.arrayBuffer();
+            }
+            if (!this._rnnoiseWorkletLoadedCtx.has(ctx)) {
+              await ctx.audioWorklet.addModule(this.rnnoiseWorkletUrl);
+              this._rnnoiseWorkletLoadedCtx.add(ctx);
+            }
+            const node = new AudioWorkletNode(ctx, 'dlp-rnnoise-ns');
+            node.port.onmessage = (ev) => {
+              const data = ev && ev.data;
+              if (!data) return;
+              if (data.type === 'dsp_stats') {
+                if (Number.isFinite(data.vadProb)) {
+                  this._lastVadProb = data.vadProb;
+                  this._postVadGateConfig();
+                }
+                this.onDspStats(data);
+              } else if (data.type === 'rnnoise_error') {
+                console.warn('[VoiceEngine] RNNoise error — falling back to spectral NS:', data.message);
+                if (!this._rnnoiseFailed) {
+                  this._rnnoiseFailed = true;
+                  this._reacquireMic(false).catch(() => {});
+                }
               }
-              if (Math.abs(ctx.sampleRate - 48000) > 1) {
-                throw new Error(`Unsupported sampleRate ${ctx.sampleRate} Hz`);
-              }
-              if (!this._rnnoiseWasmBytes) {
-                const res = await fetch(this.rnnoiseWasmUrl);
-                if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                this._rnnoiseWasmBytes = await res.arrayBuffer();
-              }
-              if (!this._rnnoiseWorkletLoadedCtx.has(ctx)) {
-                await ctx.audioWorklet.addModule(this.rnnoiseWorkletUrl);
-                this._rnnoiseWorkletLoadedCtx.add(ctx);
-              }
-              const node = new AudioWorkletNode(ctx, 'dlp-rnnoise-ns');
+            };
+            node.port.postMessage({ type: 'init_wasm', wasmBytes: this._rnnoiseWasmBytes.slice(0) });
+            this.workletNode = node;
+            this._activeWorkletKind = 'rnnoise';
+            loadedNeural = true;
+          } catch (err) {
+            console.warn('[VoiceEngine] RNNoise fallback to spectral NS:', err?.message || err);
+            this._rnnoiseFailed = true;
+          }
+        }
+        // Load dlp-spectral-ns as primary NS, or as post-neural click suppressor under RNNoise (skip under DeepFilterNet3).
+        const wantClickAfterNeural = loadedNeural && this._activeWorkletKind === 'rnnoise' && Boolean(this.settings.typingAttenuation);
+        if (!loadedNeural || wantClickAfterNeural) {
+          try {
+            if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') {
+              throw new Error('AudioWorklet unavailable');
+            }
+            if (!this._workletLoadedCtx.has(ctx)) {
+              await ctx.audioWorklet.addModule(this.workletUrl);
+              this._workletLoadedCtx.add(ctx);
+            }
+            const node = new AudioWorkletNode(ctx, 'dlp-spectral-ns');
+            if (loadedNeural) {
+              this._clickSuppressorNode = node;
+            } else {
               node.port.onmessage = (ev) => {
                 const data = ev && ev.data;
-                if (!data) return;
-                if (data.type === 'dsp_stats') {
-                  if (Number.isFinite(data.vadProb)) this._lastVadProb = data.vadProb;
+                if (data && data.type === 'dsp_stats') {
+                  if (Number.isFinite(data.speechProb)) {
+                    this._lastVadProb = data.speechProb;
+                    this._postVadGateConfig();
+                  }
                   this.onDspStats(data);
-                } else if (data.type === 'rnnoise_error') {
-                  console.warn('[VoiceEngine] RNNoise error — falling back to spectral NS:', data.message);
-                  if (!this._rnnoiseFailed) {
-                    this._rnnoiseFailed = true;
-                    this._reacquireMic(false).catch(() => {});
-                  }
                 }
               };
-              node.port.postMessage({ type: 'init_wasm', wasmBytes: this._rnnoiseWasmBytes.slice(0) });
               this.workletNode = node;
-              this._activeWorkletKind = 'rnnoise';
-              loadedNeural = true;
-            } catch (err) {
-              console.warn('[VoiceEngine] RNNoise fallback to spectral NS:', err?.message || err);
-              this._rnnoiseFailed = true;
+              this._activeWorkletKind = 'spectral';
             }
+          } catch (err) {
+            console.warn('[VoiceEngine] DSP worklet fallback to WebRTC NS:', err?.message || err);
+            if (!loadedNeural) this.workletNode = null;
+            this._clickSuppressorNode = null;
           }
-          // Load dlp-spectral-ns either as the primary NS or as a click-suppressor chained after neural NS.
-          if (!loadedNeural || this.settings.typingAttenuation) {
-            try {
-              if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') {
-                throw new Error('AudioWorklet unavailable');
-              }
-              if (!this._workletLoadedCtx.has(ctx)) {
-                await ctx.audioWorklet.addModule(this.workletUrl);
-                this._workletLoadedCtx.add(ctx);
-              }
-              const node = new AudioWorkletNode(ctx, 'dlp-spectral-ns');
-              if (loadedNeural) {
-                this._clickSuppressorNode = node;
-              } else {
-                node.port.onmessage = (ev) => {
-                  const data = ev && ev.data;
-                  if (data && data.type === 'dsp_stats') {
-                    if (Number.isFinite(data.speechProb)) this._lastVadProb = data.speechProb;
-                    this.onDspStats(data);
-                  }
-                };
-                this.workletNode = node;
-                this._activeWorkletKind = 'spectral';
-              }
-            } catch (err) {
-              console.warn('[VoiceEngine] DSP worklet fallback to WebRTC NS:', err?.message || err);
-              if (!loadedNeural) this.workletNode = null;
-              this._clickSuppressorNode = null;
-            }
-          }
-          this._postWorkletParams();
         }
+        this._postWorkletParams();
+      }
 
-        this.analyser = ctx.createAnalyser();
-        // 2048 samples @ 48 kHz = 42.7 ms window (covers almost the entire 50 ms meter tick).
-        this.analyser.fftSize = 2048;
+      this.analyser = ctx.createAnalyser();
+      // 2048 samples @ 48 kHz = 42.7 ms window (covers almost the entire 50 ms meter tick).
+      this.analyser.fftSize = 2048;
 
-        this.inputLimiter = ctx.createDynamicsCompressor();
-        this.inputLimiter.threshold.value = -3;
-        this.inputLimiter.knee.value = 4;
-        this.inputLimiter.ratio.value = 14;
-        this.inputLimiter.attack.value = 0.002;
-        this.inputLimiter.release.value = 0.08;
+      this.inputLimiter = ctx.createDynamicsCompressor();
+      this.inputLimiter.threshold.value = -3;
+      this.inputLimiter.knee.value = 4;
+      this.inputLimiter.ratio.value = 14;
+      this.inputLimiter.attack.value = 0.002;
+      this.inputLimiter.release.value = 0.08;
 
+      this.destNode = ctx.createMediaStreamDestination();
+      this.whisperDestNode = ctx.createMediaStreamDestination();
+
+      this.micSource.connect(this.highpass);
+      let tail = this.highpass;
+      if (this.workletNode) {
+        tail.connect(this.workletNode);
+        tail = this.workletNode;
+      }
+      if (this._clickSuppressorNode) {
+        tail.connect(this._clickSuppressorNode);
+        tail = this._clickSuppressorNode;
+      }
+      tail.connect(this.analyser);
+      this.analyser.connect(this.inputLimiter);
+
+      // Prefer AudioWorklet VAD/gate ('dlp-vad-gate') so PTT/VAD stays <15ms even while gaming fullscreen.
+      this.vadGateNode = null;
+      this.gateGain = null;
+      this.whisperGateGain = null;
+      try {
+        if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') {
+          throw new Error('AudioWorklet unavailable');
+        }
+        if (!this._vadGateWorkletLoadedCtx.has(ctx)) {
+          await ctx.audioWorklet.addModule(this.vadGateWorkletUrl);
+          this._vadGateWorkletLoadedCtx.add(ctx);
+        }
+        const gateNode = new AudioWorkletNode(ctx, 'dlp-vad-gate', {
+          numberOfInputs: 1,
+          numberOfOutputs: 2,
+          outputChannelCount: [1, 1],
+        });
+        gateNode.port.onmessage = (ev) => {
+          const data = ev && ev.data;
+          if (!data || data.type !== 'gate_state') return;
+          if (this.vadGateNode !== gateNode) return;
+          const wallNow = Date.now();
+          const db = Number.isFinite(data.db) ? data.db : -60;
+          const peakDb = Number.isFinite(data.peakDb) ? data.peakDb : db;
+          this.lastDb = db;
+          this._smoothDb = db;
+          this._peakHoldDb = peakDb;
+          if (data.clipped) {
+            this._clipTimestamps.push(wallNow);
+            this._lastClipAt = wallNow;
+          }
+          if (this._clipTimestamps.length > 0) {
+            this._clipTimestamps = this._clipTimestamps.filter((ts) => wallNow - ts <= 1500);
+          }
+          if (!this._isClipping && this._clipTimestamps.length >= 3) {
+            this._isClipping = true;
+            this.onClipping(true);
+          } else if (this._isClipping && wallNow - this._lastClipAt >= 3000) {
+            this._isClipping = false;
+            this._clipTimestamps = [];
+            this.onClipping(false);
+          }
+          const nextSpeak = Boolean(data.speaking && this.hasLiveMic() && !this._isMicLocked() && !this.muted && !this.whispering);
+          if (nextSpeak !== this.speaking) {
+            this.speaking = nextSpeak;
+            this._applyOutputVolumes();
+            if (this.inVoice) this.onSpeakingChange(nextSpeak);
+          }
+          if (this._meterActive || this.testing) {
+            this.onMeter(db, nextSpeak, peakDb);
+          }
+        };
+        this.inputLimiter.connect(gateNode);
+        gateNode.connect(this.destNode, 0);
+        gateNode.connect(this.whisperDestNode, 1);
+        this.vadGateNode = gateNode;
+      } catch (err) {
+        console.warn('[VoiceEngine] vad-gate worklet unavailable, using GainNode fallback:', err?.message || err);
         this.gateGain = ctx.createGain();
-        // Preserve active gate state across NS switches so listening/speaking never gets stuck muted.
         const micLockedNow = this._isMicLocked();
         this.gateGain.gain.value = !micLockedNow && !this.muted && this.speaking && !this.whispering ? 1 : 0;
-
-        this.destNode = ctx.createMediaStreamDestination();
         this.whisperGateGain = ctx.createGain();
         this.whisperGateGain.gain.value = !micLockedNow && this.whispering ? 1 : 0;
-        this.whisperDestNode = ctx.createMediaStreamDestination();
-
-        this.micSource.connect(this.highpass);
-        let tail = this.highpass;
-        if (this.workletNode) {
-          tail.connect(this.workletNode);
-          tail = this.workletNode;
-        }
-        if (this._clickSuppressorNode) {
-          tail.connect(this._clickSuppressorNode);
-          tail = this._clickSuppressorNode;
-        }
-        tail.connect(this.analyser);
-        this.analyser.connect(this.inputLimiter);
         this.inputLimiter.connect(this.gateGain);
         this.gateGain.connect(this.destNode);
         this.inputLimiter.connect(this.whisperGateGain);
         this.whisperGateGain.connect(this.whisperDestNode);
+      }
 
-        this.testGain = ctx.createGain();
-        this.testGain.gain.value = this.testing ? 1 : 0;
-        this.gateGain.connect(this.testGain);
-        this.testGain.connect(ctx.destination);
-
-        this.processedStream = this.destNode.stream;
-        this.whisperStream = this.whisperDestNode.stream;
-        this._ensureLoop();
-        return this.processedStream;
-      });
+      this.processedStream = this.destNode.stream;
+      this.whisperStream = this.whisperDestNode.stream;
+      this._setMicStatus('ok', '');
+      this._postVadGateConfig();
+      if (this.testing) {
+        await this._syncTestPlayback();
+      }
+      this._ensureLoop();
+      return this.processedStream;
     }
 
-    async _reacquireMic(recreateCtx = false) {
-      const seq = ++this._reacquireSeq;
-      const oldTrack = this.processedStream?.getAudioTracks?.()[0];
-      this._teardownMic();
+    async _reacquireMic(recreateCaptureCtx = false) {
+      return this._runMicLocked(async () => {
+        const seq = ++this._reacquireSeq;
+        const oldTrack = this.processedStream?.getAudioTracks?.()[0];
+        this._teardownMic();
 
-      if (recreateCtx && this.audioCtx) {
-        for (const peer of this.peers.values()) {
-          try { peer.sourceNode?.disconnect(); } catch {}
-          try { peer.analyser?.disconnect(); } catch {}
-          try { peer.gainNode?.disconnect(); } catch {}
-          peer.sourceNode = null;
-          peer.analyser = null;
-          peer.gainNode = null;
+        if (recreateCaptureCtx && this.captureCtx) {
+          try { await this.captureCtx.close(); } catch {}
+          this.captureCtx = null;
         }
-        for (const peer of this.whisperPeers.values()) {
-          try { peer.sourceNode?.disconnect(); } catch {}
-          try { peer.analyser?.disconnect(); } catch {}
-          try { peer.gainNode?.disconnect(); } catch {}
-          peer.sourceNode = null;
-          peer.analyser = null;
-          peer.gainNode = null;
+
+        if (seq !== this._reacquireSeq) return;
+        const stream = await this._acquireMicUnlocked();
+        if (seq !== this._reacquireSeq) return;
+        const newTrack = stream?.getAudioTracks?.()[0] || null;
+        if (this.testing && stream) {
+          await this._syncTestPlayback();
+        } else {
+          this._disconnectTestPlayback();
         }
-        try { this.outputLimiter?.disconnect(); } catch {}
-        this.outputLimiter = null;
-        this._outputLimiterCtx = null;
-        try { await this.audioCtx.close(); } catch {}
-        this.audioCtx = null;
-      }
 
-      if (seq !== this._reacquireSeq) return;
-      const stream = await this._acquireMic();
-      if (seq !== this._reacquireSeq) return;
-      const newTrack = stream?.getAudioTracks?.()[0] || null;
-      // Ensure loopback test gain stays synced if user toggled Test during rebuild.
-      if (this.testGain) this.testGain.gain.value = this.testing ? 1 : 0;
-
-      if (recreateCtx && this.audioCtx) {
-        const ctx = this.audioCtx;
-        const limiter = this._ensureOutputLimiter(ctx);
-        const reattach = (peer) => {
-          if (!peer.remoteStream || !limiter) return;
-          try {
-            const src = ctx.createMediaStreamSource(peer.remoteStream);
-            const an = ctx.createAnalyser();
-            an.fftSize = 512;
-            const gn = ctx.createGain();
-            gn.gain.value = this.deafened ? 0 : (this.peerVolumes.get(peer.uid) ?? 1.0) * this.settings.outputVolume;
-            src.connect(an);
-            an.connect(gn);
-            gn.connect(limiter);
-            if (peer.audioEl) peer.audioEl.volume = 0;
-            peer.sourceNode = src;
-            peer.analyser = an;
-            peer.gainNode = gn;
-          } catch {
-            if (peer.audioEl) peer.audioEl.volume = 1;
+        if (newTrack && oldTrack !== newTrack) {
+          await this._upgradeP2PTrack(newTrack);
+          if (this.isSfuActive()) {
+            await this._publishSfuMicTrack();
           }
-        };
-        for (const peer of this.peers.values()) reattach(peer);
-        for (const peer of this.whisperPeers.values()) {
-          if (peer.direction === 'in') reattach(peer);
-        }
-        this._applyOutputVolumes();
-      }
-
-      if (newTrack && oldTrack !== newTrack) {
-        await this._upgradeP2PTrack(newTrack);
-        if (this.isSfuActive()) {
-          await this._publishSfuMicTrack();
-        }
-        const newWhisperTrack = this.whisperStream?.getAudioTracks?.()[0];
-        if (newWhisperTrack) {
-          for (const peer of this.whisperPeers.values()) {
-            if (peer.direction !== 'out') continue;
-            const sender = peer.pc.getSenders().find((s) => s.track && s.track.kind === 'audio');
-            if (sender) {
-              try { await sender.replaceTrack(newWhisperTrack); } catch {}
+          const newWhisperTrack = this.whisperStream?.getAudioTracks?.()[0];
+          if (newWhisperTrack) {
+            for (const peer of this.whisperPeers.values()) {
+              if (peer.direction !== 'out') continue;
+              const sender = peer.pc.getSenders().find((s) => s.track && s.track.kind === 'audio');
+              if (sender) {
+                try { await sender.replaceTrack(newWhisperTrack); } catch {}
+              }
             }
           }
         }
-      }
+      });
     }
 
     _teardownMic() {
@@ -2293,29 +2705,34 @@
           this.workletNode.port.postMessage({ type: this._activeWorkletKind === 'deepfilter' ? 'dispose' : 'destroy' });
         } catch {}
       }
+      if (this.vadGateNode) {
+        try { this.vadGateNode.port.postMessage({ type: 'dispose' }); } catch {}
+      }
+      this._disconnectTestPlayback();
       try { this.micSource?.disconnect(); } catch {}
       try { this.highpass?.disconnect(); } catch {}
       try { this.workletNode?.disconnect(); } catch {}
       try { this._clickSuppressorNode?.disconnect(); } catch {}
+      try { this.vadGateNode?.disconnect(); } catch {}
       try { this.analyser?.disconnect(); } catch {}
       try { this.inputLimiter?.disconnect(); } catch {}
       try { this.gateGain?.disconnect(); } catch {}
       try { this.whisperGateGain?.disconnect(); } catch {}
-      try { this.testGain?.disconnect(); } catch {}
       this.micSource = null;
       this.highpass = null;
       this.workletNode = null;
       this._clickSuppressorNode = null;
+      this.vadGateNode = null;
       this._activeWorkletKind = null;
       this.analyser = null;
       this.inputLimiter = null;
       this.gateGain = null;
       this.whisperGateGain = null;
-      this.testGain = null;
       this.destNode = null;
       this.whisperDestNode = null;
       this.processedStream = null;
       this.whisperStream = null;
+      this._lastVadProb = 1.0;
 
       if (this._isClipping) {
         this._isClipping = false;
@@ -2325,9 +2742,13 @@
     }
 
     _applyGate(override) {
-      if (!this.audioCtx) return;
-      const locked = this._isMicLocked() && !this.testing;
-      const now = this.audioCtx.currentTime;
+      if (this.vadGateNode) {
+        this._postVadGateConfig();
+        return;
+      }
+      if (!this.captureCtx) return;
+      const locked = (this._isMicLocked() && !this.testing) || !this.hasLiveMic();
+      const now = this.captureCtx.currentTime;
       const whisperOpen = !locked && this.whispering;
       // Mute normal room feed whenever whispering so only whisper list recipients hear you.
       const roomTarget = (locked || whisperOpen) ? 0 : (override !== null ? override : (this.speaking ? 1 : 0));
@@ -2375,6 +2796,8 @@
           } else {
             peer.gainNode.gain.value = target;
           }
+        } else if (peer.audioEl) {
+          peer.audioEl.volume = Math.max(0, Math.min(1, target));
         }
         if (peer.audioEl) {
           peer.audioEl.muted = this.deafened || streamVoiceMuted;
@@ -2395,38 +2818,84 @@
           } else {
             peer.gainNode.gain.value = target;
           }
+        } else if (peer.audioEl) {
+          peer.audioEl.volume = Math.max(0, Math.min(1, target));
         }
         if (peer.audioEl) {
           peer.audioEl.muted = this.deafened;
+          if (!peer.audioEl.muted && peer.audioEl.paused) {
+            peer.audioEl.play().catch(() => {});
+          }
+        }
+      }
+
+      // Keep local mic loopback test synced with outputVolume & deafened state
+      if (this.testing) {
+        const testVol = this.deafened ? 0 : Math.max(0, Math.min(2, Number(this.settings.outputVolume ?? 1.0)));
+        if (this.testGain) {
+          if (this._testCtx && typeof this.testGain.gain.setTargetAtTime === 'function') {
+            this.testGain.gain.setTargetAtTime(testVol, this._testCtx.currentTime, 0.02);
+          } else {
+            this.testGain.gain.value = testVol;
+          }
+        }
+        if (this.testAudioEl) {
+          this.testAudioEl.muted = this.deafened;
+          this.testAudioEl.volume = Math.max(0, Math.min(1, testVol));
+          if (!this.testAudioEl.muted && this.testAudioEl.paused) {
+            this.testAudioEl.play().catch(() => {});
+          }
         }
       }
     }
 
     async _applyOutputDevice() {
       const sinkId = this.settings.outputDeviceId || '';
-      if (this.audioCtx && typeof this.audioCtx.setSinkId === 'function') {
-        try { await this.audioCtx.setSinkId(sinkId); } catch {}
+      const useElFallback = this._shouldUseElFallbackForSink();
+      if (this.audioCtx) {
+        await this._ensureAudioCtx();
       }
-      for (const peer of this.peers.values()) {
-        if (peer.audioEl) {
-          if (typeof peer.audioEl.setSinkId === 'function') {
-            try { await peer.audioEl.setSinkId(sinkId); } catch {}
-          }
-          if (!this.deafened && peer.audioEl.paused) {
-            peer.audioEl.play().catch(() => {});
+      const applyElSink = async (peer) => {
+        if (!peer.audioEl) return;
+        if (typeof peer.audioEl.setSinkId === 'function') {
+          try { await peer.audioEl.setSinkId(sinkId); } catch {}
+        }
+        if (this.audioCtx && peer.sourceNode && peer.analyser) {
+          if (useElFallback && peer.gainNode) {
+            try { peer.analyser.disconnect(peer.gainNode); } catch {}
+            try { peer.gainNode.disconnect(); } catch {}
+            peer.gainNode = null;
+          } else if (!useElFallback && !peer.gainNode) {
+            try {
+              const limiter = this._ensureOutputLimiter(this.audioCtx);
+              const gn = this.audioCtx.createGain();
+              gn.gain.value = this.deafened ? 0 : (this.peerVolumes.get(peer.uid) ?? 1.0) * this.settings.outputVolume;
+              peer.analyser.connect(gn);
+              gn.connect(limiter);
+              peer.gainNode = gn;
+              peer.audioEl.volume = 0;
+            } catch {}
           }
         }
+        if (!this.deafened && peer.audioEl.paused) {
+          peer.audioEl.play().catch(() => {});
+        }
+      };
+      for (const peer of this.peers.values()) {
+        await applyElSink(peer);
       }
       for (const peer of this.whisperPeers.values()) {
-        if (peer.audioEl) {
-          if (typeof peer.audioEl.setSinkId === 'function') {
-            try { await peer.audioEl.setSinkId(sinkId); } catch {}
-          }
-          if (!this.deafened && peer.audioEl.paused) {
-            peer.audioEl.play().catch(() => {});
-          }
+        await applyElSink(peer);
+      }
+      if (this.testing) {
+        const wantElForTest = this._shouldUseElFallbackForSink();
+        if (Boolean(this.testAudioEl) !== wantElForTest) {
+          await this._syncTestPlayback();
+        } else if (this.testAudioEl && typeof this.testAudioEl.setSinkId === 'function') {
+          try { await this.testAudioEl.setSinkId(sinkId); } catch {}
         }
       }
+      this._applyOutputVolumes();
     }
 
     _ensureLoop() {
@@ -2439,98 +2908,105 @@
         }
 
         const wallNow = Date.now();
-        let db = -60;
-        let clippedFrame = false;
-
-        if (this.analyser) {
-          if (this._vadBuf.length < this.analyser.fftSize) {
-            this._vadBuf = new Float32Array(this.analyser.fftSize);
-          }
-          this.analyser.getFloatTimeDomainData(this._vadBuf);
-          let sum = 0;
-          const len = this.analyser.fftSize;
-          for (let i = 0; i < len; i++) {
-            const sample = this._vadBuf[i];
-            sum += sample * sample;
-            if (!clippedFrame && Math.abs(sample) >= 0.96) {
-              clippedFrame = true;
-            }
-          }
-          db = rmsToDb(Math.sqrt(sum / len));
-        }
-
-        // Clipping detector (v14): >= 3 frames in 1500ms -> true, hold 3000ms after last clip
-        if (clippedFrame) {
-          this._clipTimestamps.push(wallNow);
-          this._lastClipAt = wallNow;
-        }
-        if (this._clipTimestamps.length > 0) {
-          this._clipTimestamps = this._clipTimestamps.filter((ts) => wallNow - ts <= 1500);
-        }
-        if (!this._isClipping && this._clipTimestamps.length >= 3) {
-          this._isClipping = true;
-          this.onClipping(true);
-        } else if (this._isClipping && wallNow - this._lastClipAt >= 3000) {
-          this._isClipping = false;
-          this._clipTimestamps = [];
-          this.onClipping(false);
-        }
-
-        this.lastDb = db;
-        // Classic PPM meter ballistics: fast attack (~0.68), smooth release (~0.16), 700 ms peak hold.
-        if (db >= this._smoothDb) {
-          this._smoothDb += (db - this._smoothDb) * 0.68;
-        } else {
-          this._smoothDb += (db - this._smoothDb) * 0.16;
-        }
-        if (db >= this._peakHoldDb) {
-          this._peakHoldDb = db;
-          this._peakHoldUntil = wallNow + 700;
-        } else if (wallNow >= this._peakHoldUntil) {
-          this._peakHoldDb = Math.max(this._smoothDb, this._peakHoldDb - 0.9);
-        }
-        const meterDb = this._smoothDb;
-        const now = performance.now();
         const micLocked = this._isMicLocked();
         if (micLocked && this.whispering) {
           this.stopWhisper();
         }
 
-        let shouldSpeak = false;
-        const thresh = Number(this.settings.thresholdDb);
-        const hybridOk = this.settings.vadMode !== 'hybrid' || !this.workletNode || this._lastVadProb >= 0.42;
-        const isAbove = meterDb >= thresh && hybridOk;
-        if (isAbove) this.lastVoiceAboveAt = now;
-        const vadActive = isAbove || (now - this.lastVoiceAboveAt < 220);
+        // JS fallback VAD/gate when AudioWorklet 'dlp-vad-gate' is unavailable.
+        if (!this.vadGateNode) {
+          let db = -60;
+          let clippedFrame = false;
 
-        if (!micLocked && !this.muted && !this.whispering && (this.inVoice || this.testing)) {
-          if (this.settings.captureMode === 'continuous') {
-            shouldSpeak = true;
-          } else if (this.settings.captureMode === 'ptt') {
-            const rawDelay = Number(this.settings.pttReleaseDelayMs);
-            const releaseDelayMs = Math.max(0, Math.min(5000, Number.isFinite(rawDelay) ? rawDelay : 0));
-            const pttActive = this.pttPressed || (
-              Boolean(this.settings.pttReleaseDelayEnabled) &&
-              this._lastPttReleaseAt > 0 &&
-              (now - this._lastPttReleaseAt < releaseDelayMs)
-            );
-            shouldSpeak = this.settings.pttWithVad ? (pttActive && vadActive) : pttActive;
-          } else {
-            shouldSpeak = vadActive;
+          if (this.analyser) {
+            if (this._vadBuf.length < this.analyser.fftSize) {
+              this._vadBuf = new Float32Array(this.analyser.fftSize);
+            }
+            this.analyser.getFloatTimeDomainData(this._vadBuf);
+            let sum = 0;
+            const len = this.analyser.fftSize;
+            for (let i = 0; i < len; i++) {
+              const sample = this._vadBuf[i];
+              sum += sample * sample;
+              if (!clippedFrame && Math.abs(sample) >= 0.96) {
+                clippedFrame = true;
+              }
+            }
+            db = rmsToDb(Math.sqrt(sum / len));
           }
-        } else if (this.testing && !this.inVoice && !this.muted) {
-          // Local mic loopback test remains usable even if server-muted
-          shouldSpeak = vadActive;
-        }
 
-        if (shouldSpeak !== this.speaking) {
-          this.speaking = shouldSpeak;
-          this._applyGate(shouldSpeak ? 1 : 0);
-          this._applyOutputVolumes();
-          if (this.inVoice) this.onSpeakingChange(shouldSpeak);
-        }
-        if (this._meterActive || this.testing) {
-          this.onMeter(meterDb, shouldSpeak, this._peakHoldDb);
+          // Clipping detector (v14): >= 3 frames in 1500ms -> true, hold 3000ms after last clip
+          if (clippedFrame) {
+            this._clipTimestamps.push(wallNow);
+            this._lastClipAt = wallNow;
+          }
+          if (this._clipTimestamps.length > 0) {
+            this._clipTimestamps = this._clipTimestamps.filter((ts) => wallNow - ts <= 1500);
+          }
+          if (!this._isClipping && this._clipTimestamps.length >= 3) {
+            this._isClipping = true;
+            this.onClipping(true);
+          } else if (this._isClipping && wallNow - this._lastClipAt >= 3000) {
+            this._isClipping = false;
+            this._clipTimestamps = [];
+            this.onClipping(false);
+          }
+
+          this.lastDb = db;
+          // Classic PPM meter ballistics: fast attack (~0.68), smooth release (~0.16), 700 ms peak hold.
+          if (db >= this._smoothDb) {
+            this._smoothDb += (db - this._smoothDb) * 0.68;
+          } else {
+            this._smoothDb += (db - this._smoothDb) * 0.16;
+          }
+          if (db >= this._peakHoldDb) {
+            this._peakHoldDb = db;
+            this._peakHoldUntil = wallNow + 700;
+          } else if (wallNow >= this._peakHoldUntil) {
+            this._peakHoldDb = Math.max(this._smoothDb, this._peakHoldDb - 0.9);
+          }
+          const meterDb = this._smoothDb;
+          const now = performance.now();
+
+          let shouldSpeak = false;
+          const hasMic = this.hasLiveMic();
+          const thresh = Number(this.settings.thresholdDb);
+          const hybridOk = this.settings.vadMode !== 'hybrid' || !this.workletNode || this._lastVadProb >= 0.42;
+          const isAbove = hasMic && meterDb >= thresh && hybridOk;
+          if (isAbove) this.lastVoiceAboveAt = now;
+          const vadActive = hasMic && (isAbove || (now - this.lastVoiceAboveAt < 220));
+
+          const computeModeOpen = () => {
+            if (this.settings.captureMode === 'continuous') return true;
+            if (this.settings.captureMode === 'ptt') {
+              const rawDelay = Number(this.settings.pttReleaseDelayMs);
+              const releaseDelayMs = Math.max(0, Math.min(5000, Number.isFinite(rawDelay) ? rawDelay : 0));
+              const pttActive = this.pttPressed || (
+                Boolean(this.settings.pttReleaseDelayEnabled) &&
+                this._lastPttReleaseAt > 0 &&
+                (now - this._lastPttReleaseAt < releaseDelayMs)
+              );
+              return this.settings.pttWithVad ? (pttActive && vadActive) : pttActive;
+            }
+            return vadActive;
+          };
+
+          if (hasMic && !micLocked && !this.muted && !this.whispering && (this.inVoice || this.testing)) {
+            shouldSpeak = computeModeOpen();
+          } else if (hasMic && this.testing && !this.inVoice && !this.muted) {
+            // Local mic loopback test remains usable even if server-muted, honoring captureMode
+            shouldSpeak = computeModeOpen();
+          }
+
+          if (shouldSpeak !== this.speaking) {
+            this.speaking = shouldSpeak;
+            this._applyGate(shouldSpeak ? 1 : 0);
+            this._applyOutputVolumes();
+            if (this.inVoice) this.onSpeakingChange(shouldSpeak);
+          }
+          if (this._meterActive || this.testing) {
+            this.onMeter(meterDb, shouldSpeak, this._peakHoldDb);
+          }
         }
 
         // Check remote peers speaking ring
@@ -2643,16 +3119,27 @@
 
     async beginTest() {
       this.testing = true;
-      if (!this.rawMicStream) await this._acquireMic();
+      if (!this.hasLiveMic()) {
+        await this._acquireMic();
+      }
+      if (!this.hasLiveMic()) {
+        this.testing = false;
+        this._postVadGateConfig();
+        try { this.onMicStatusChange(this.micStatus, this._micErrorDetail); } catch {}
+        return false;
+      }
       this._postWorkletParams();
-      if (this.testGain) this.testGain.gain.value = 1;
+      this._postVadGateConfig();
+      await this._syncTestPlayback();
       this._ensureLoop();
+      return true;
     }
 
     endTest() {
       this.testing = false;
       this._postWorkletParams();
-      if (this.testGain) this.testGain.gain.value = 0;
+      this._postVadGateConfig();
+      this._disconnectTestPlayback();
       if (!this.inVoice && !this.whispering) {
         this._teardownMic();
         this.speaking = false;
@@ -2665,10 +3152,12 @@
 
     async joinRoom(peerUids = [], channelId = undefined, topology = null) {
       this.leaveRoom();
+      const seq = ++this._joinSeq;
       if (channelId !== undefined) this.currentChannelId = channelId;
       this._knownPeerUids = new Set((peerUids || []).filter((u) => u && u !== this.selfUid));
       this.inVoice = true;
       this._ensureLoop();
+      this._ensureAudioCtx().catch(() => {});
       if (topology && typeof topology === 'object') {
         this.topologyInfo = { ...this.topologyInfo, ...topology };
       }
@@ -2676,47 +3165,61 @@
         this.topologyInfo?.topology === 'sfu' && this.topologyInfo?.sfu_url && this.topologyInfo?.sfu_token && this._sfuLib()
       );
       if (wantSfu) {
-        // Connect SFU and acquire mic/WASM in parallel so remote voices play in <500ms.
-        const micPromise = (this._micReadyPromise = this._acquireMic().then(async (stream) => {
-          if (stream && this.inVoice && this.isSfuActive()) {
+        // Connect SFU and acquire mic/WASM in parallel so remote voices play immediately even without a mic.
+        this._micReadyPromise = this._acquireMic().then(async (stream) => {
+          if (seq !== this._joinSeq || !this.inVoice) return null;
+          if (stream && this.isSfuActive()) {
             await this._publishSfuMicTrack();
           }
           return stream;
         }).finally(() => {
-          if (this._micReadyPromise === micPromise) this._micReadyPromise = null;
-        }));
-        const sfuOk = await this._connectSfu(this.topologyInfo);
-        await micPromise;
+          if (seq === this._joinSeq) this._micReadyPromise = null;
+        });
+        await this._connectSfu(this.topologyInfo);
+        if (seq !== this._joinSeq || !this.inVoice) return;
         // Stay on SFU while server topology is SFU (reconnect scheduler handles transient failures)
-        if (sfuOk || (this.inVoice && this.topologyInfo?.topology === 'sfu')) {
-          return;
-        }
-      } else {
-        const micPromise = (this._micReadyPromise = this._acquireMic().finally(() => {
-          if (this._micReadyPromise === micPromise) this._micReadyPromise = null;
-        }));
-        await micPromise;
+        return;
       }
-      if (!this.inVoice) return;
+
+      // Mesh: create recvonly peer connections immediately without blocking on _acquireMic()!
       this._activeTopology = 'mesh';
-      const micTrack = this.processedStream?.getAudioTracks?.()[0];
-      if (micTrack) await this._upgradeP2PTrack(micTrack);
+      const micPromise = (this._micReadyPromise = this._acquireMic().then(async (stream) => {
+        if (seq !== this._joinSeq || !this.inVoice) return null;
+        const micTrack = stream?.getAudioTracks?.()[0];
+        if (micTrack && this._activeTopology === 'mesh') {
+          await this._upgradeP2PTrack(micTrack);
+        } else if (stream && this.isSfuActive()) {
+          await this._publishSfuMicTrack();
+        }
+        return stream;
+      }).finally(() => {
+        if (this._micReadyPromise === micPromise) this._micReadyPromise = null;
+      }));
+
       await Promise.allSettled((peerUids || []).map((uid) => {
         const init = Boolean(this.selfUid && this.selfUid < uid);
         return this.onPeerJoined(uid, init);
       }));
+      if (seq !== this._joinSeq || !this.inVoice) return;
+      this._postVadGateConfig();
     }
 
     leaveRoom() {
+      this._joinSeq++;
       this.inVoice = false;
       this._activeTopology = 'mesh';
       this._telemetryPrev = null;
       this._knownPeerUids.clear();
       this._sfuOpSeq++;
+      this._sfuReconnectAttempts = 0;
       this._disconnectSfu({ clearWatching: true });
       this._cleanupScreenShare();
       for (const uid of [...this.peers.keys()]) this.removePeer(uid);
-      if (!this.testing && !this.whispering) this._teardownMic();
+      if (!this.testing && !this.whispering) {
+        this._teardownMic();
+        this._setMicStatus('idle', '');
+      }
+      this._postVadGateConfig();
       if (this.speaking) {
         this.speaking = false;
         this.onSpeakingChange(false);
@@ -2931,7 +3434,7 @@
       // Register teardown handle BEFORE first await so immediate stop cancels cleanly.
       let stopAudio = null;
       let audioCtx = null;
-      let workletUrl = null;
+      let loopbackNode = null;
       this._screenCaptureStop = () => {
         stopped = true;
         clearTimeout(timerId);
@@ -2944,13 +3447,14 @@
           try { stopAudio(); } catch {}
           stopAudio = null;
         }
+        if (loopbackNode) {
+          try { loopbackNode.port.postMessage({ type: 'dispose' }); } catch {}
+          try { loopbackNode.disconnect(); } catch {}
+          loopbackNode = null;
+        }
         if (audioCtx) {
           try { audioCtx.close(); } catch {}
           audioCtx = null;
-        }
-        if (workletUrl) {
-          try { URL.revokeObjectURL(workletUrl); } catch {}
-          workletUrl = null;
         }
       };
 
@@ -2968,65 +3472,13 @@
           if (Math.abs(audioCtx.sampleRate - 48000) > 1) {
             console.warn('[screen-audio] AudioContext sampleRate is', audioCtx.sampleRate, 'Hz (expected 48000 Hz)');
           }
-          const workletSrc = `
-            class DlpLoopbackSrc extends AudioWorkletProcessor {
-              constructor() {
-                super();
-                this.cap = 16384; // even capacity for interleaved stereo pairs
-                this.maxLen = 5760; // ~60 ms stereo @ 48 kHz drift cap
-                this.buf = new Float32Array(this.cap);
-                this.r = 0;
-                this.w = 0;
-                this.len = 0;
-                this.port.onmessage = (e) => {
-                  const data = e.data;
-                  if (!data || data.length < 2) return;
-                  const evenLen = data.length & ~1;
-                  for (let i = 0; i < evenLen; i += 2) {
-                    if (this.len + 2 > this.cap) {
-                      this.r = (this.r + 2) % this.cap;
-                      this.len -= 2;
-                    }
-                    this.buf[this.w] = data[i];
-                    this.buf[(this.w + 1) % this.cap] = data[i + 1];
-                    this.w = (this.w + 2) % this.cap;
-                    this.len += 2;
-                  }
-                  if (this.len > this.maxLen) {
-                    const drop = (this.len - this.maxLen) & ~1;
-                    this.r = (this.r + drop) % this.cap;
-                    this.len -= drop;
-                  }
-                };
-              }
-              process(_inputs, outputs) {
-                const out = outputs[0];
-                if (!out || !out.length) return true;
-                const l = out[0];
-                const r = out[1] || out[0];
-                for (let i = 0; i < l.length; i++) {
-                  if (this.len >= 2) {
-                    l[i] = this.buf[this.r];
-                    r[i] = this.buf[(this.r + 1) % this.cap];
-                    this.r = (this.r + 2) % this.cap;
-                    this.len -= 2;
-                  } else {
-                    l[i] = 0;
-                    r[i] = 0;
-                  }
-                }
-                return true;
-              }
-            }
-            registerProcessor('dlp-loopback-src', DlpLoopbackSrc);
-          `;
-          workletUrl = URL.createObjectURL(new Blob([workletSrc], { type: 'application/javascript' }));
-          await audioCtx.audioWorklet.addModule(workletUrl);
+          await audioCtx.audioWorklet.addModule(this.loopbackWorkletUrl);
           const node = new AudioWorkletNode(audioCtx, 'dlp-loopback-src', {
             numberOfInputs: 0,
             numberOfOutputs: 1,
             outputChannelCount: [2],
           });
+          loopbackNode = node;
           const dest = audioCtx.createMediaStreamDestination();
           node.connect(dest);
           if (audioCtx.state === 'suspended') {
@@ -3048,8 +3500,12 @@
           }
         } catch (err) {
           console.warn('[screen-audio] native loopback failed, continuing video-only:', err);
+          if (loopbackNode) {
+            try { loopbackNode.port.postMessage({ type: 'dispose' }); } catch {}
+            try { loopbackNode.disconnect(); } catch {}
+            loopbackNode = null;
+          }
           if (audioCtx) { try { audioCtx.close(); } catch {} audioCtx = null; }
-          if (workletUrl) { try { URL.revokeObjectURL(workletUrl); } catch {} workletUrl = null; }
         }
       }
 
@@ -3087,11 +3543,8 @@
 
     stopScreenShare() {
       const wasSharing = Boolean(this.screenSharing);
-      this._unpublishSfuScreenTracks();
-      if (this._screenCaptureStop) {
-        try { this._screenCaptureStop(); } catch {}
-        this._screenCaptureStop = null;
-      }
+      const capStop = this._screenCaptureStop;
+      this._screenCaptureStop = null;
       const stream = this.screenStream;
       this.screenStream = null;
       this.screenPreviewStream = null;
@@ -3099,11 +3552,20 @@
       this.screenSharing = false;
       this.screenVoiceMutedForViewers = false;
 
-      if (stream) {
-        for (const t of stream.getTracks()) {
-          try { t.stop(); } catch {}
+      const unpubPromise = this._unpublishSfuScreenTracks().catch(() => {});
+      const cleanupTracks = () => {
+        if (capStop) {
+          try { capStop(); } catch {}
         }
-      }
+        if (stream) {
+          for (const t of stream.getTracks()) {
+            try { t.stop(); } catch {}
+          }
+        }
+      };
+      // Wait for SFU unpublish to settle before stopping tracks so LiveKit cleans up publishers cleanly.
+      unpubPromise.finally(cleanupTracks);
+
       for (const watcherUid of [...this.screenOutPeers.keys()]) {
         this.handleScreenWatcherLeft(watcherUid);
       }
@@ -3339,7 +3801,8 @@
 
       pc.onconnectionstatechange = () => {
         if ((pc.connectionState === 'failed' || pc.connectionState === 'closed') && this.screenInPeers.get(fromUid) === entry) {
-          this._disposeScreenInEntry(fromUid, true);
+          // Do not kick SFU screen-share viewers when an old P2P screen PC closes during Mesh->SFU transition.
+          this._disposeScreenInEntry(fromUid, this.topologyInfo?.topology !== 'sfu');
         }
       };
 
@@ -3434,9 +3897,17 @@
     }
 
     async startWhisper(targetUids) {
-      if (this._isMicLocked()) return;
+      if (this._isMicLocked()) return false;
       const targets = [...new Set((Array.isArray(targetUids) ? targetUids : []).filter(Boolean))];
-      if (!targets.length) return;
+      if (!targets.length) return false;
+
+      if (!this.hasLiveMic()) {
+        await this._acquireMic();
+      }
+      if (!this.hasLiveMic()) {
+        try { this.onMicStatusChange(this.micStatus, this._micErrorDetail); } catch {}
+        return false;
+      }
 
       // Close previous outgoing whisper PCs
       for (const [key, peer] of [...this.whisperPeers.entries()]) {
@@ -3451,8 +3922,8 @@
         this.speaking = false;
         this.onSpeakingChange(false);
       }
-      if (!this.rawMicStream) await this._acquireMic();
       this._applyGate(null);
+      this._postVadGateConfig();
       this._ensureLoop();
       this.playCue('whisper_out');
       this.onStateChange(this._statePayload());
@@ -3468,6 +3939,7 @@
           console.warn('[VoiceEngine] startWhisper createOffer failed:', err);
         }
       }
+      return true;
     }
 
     stopWhisper() {
@@ -3479,6 +3951,7 @@
       this.whispering = false;
       this.whisperTargets = [];
       this._applyGate(null);
+      this._postVadGateConfig();
       if (!this.inVoice && !this.testing) {
         this._teardownMic();
         if (this.speaking) {
@@ -3560,8 +4033,11 @@
           peer.remoteStream = stream;
           const audioEl = new Audio();
           audioEl.autoplay = true;
+          audioEl.playsInline = true;
           audioEl.srcObject = stream;
           audioEl.muted = this.deafened;
+          const sink = this._getAudioSinkEl();
+          if (sink) sink.appendChild(audioEl);
           if (typeof audioEl.setSinkId === 'function' && this.settings.outputDeviceId) {
             try { await audioEl.setSinkId(this.settings.outputDeviceId); } catch {}
           }
@@ -3573,18 +4049,25 @@
               const src = ctx.createMediaStreamSource(stream);
               const an = ctx.createAnalyser();
               an.fftSize = 512;
-              const gn = ctx.createGain();
-              gn.gain.value = this.deafened ? 0 : (this.peerVolumes.get(uid) ?? 1.0) * this.settings.outputVolume;
               src.connect(an);
-              an.connect(gn);
-              gn.connect(limiter);
-              audioEl.volume = 0;
               peer.sourceNode = src;
               peer.analyser = an;
-              peer.gainNode = gn;
+              if (this._shouldUseElFallbackForSink()) {
+                const target = this.deafened ? 0 : (this.peerVolumes.get(uid) ?? 1.0) * this.settings.outputVolume;
+                audioEl.volume = Math.max(0, Math.min(1, target));
+                peer.gainNode = null;
+              } else {
+                const gn = ctx.createGain();
+                gn.gain.value = this.deafened ? 0 : (this.peerVolumes.get(uid) ?? 1.0) * this.settings.outputVolume;
+                an.connect(gn);
+                gn.connect(limiter);
+                audioEl.volume = 0;
+                peer.gainNode = gn;
+              }
             }
           } catch {
-            audioEl.volume = 1;
+            const target = this.deafened ? 0 : (this.peerVolumes.get(uid) ?? 1.0) * this.settings.outputVolume;
+            audioEl.volume = Math.max(0, Math.min(1, target));
           }
           audioEl.play().catch(() => {});
         };
@@ -3627,11 +4110,16 @@
 
     async _renegotiatePeer(peer, { iceRestart = false } = {}) {
       if (!peer?.pc || peer.sfu || !this.inVoice || peer.makingOffer) return;
-      if (peer.pc.signalingState !== 'stable') return;
+      if (peer.pc.signalingState !== 'stable') {
+        peer.needsRenegotiate = true;
+        return;
+      }
       try {
         if (iceRestart && typeof peer.pc.setConfiguration === 'function') {
           try { peer.pc.setConfiguration({ iceServers: this.iceServers }); } catch {}
         }
+        peer.ignoreOffer = false;
+        peer.needsRenegotiate = false;
         peer.makingOffer = true;
         const offer = await peer.pc.createOffer({
           offerToReceiveAudio: true,
@@ -3674,7 +4162,11 @@
           } catch {}
         }
         if (needsRenegotiate) {
-          await this._renegotiatePeer(peer, { iceRestart: false });
+          if (peer.pc.signalingState !== 'stable') {
+            peer.needsRenegotiate = true;
+          } else {
+            await this._renegotiatePeer(peer, { iceRestart: false });
+          }
         }
       }
     }
@@ -3685,9 +4177,12 @@
         if (peer.iceRestartTimer) { clearTimeout(peer.iceRestartTimer); peer.iceRestartTimer = null; }
         if (peer.iceCheckTimer) { clearTimeout(peer.iceCheckTimer); peer.iceCheckTimer = null; }
       };
-      const triggerIceRestart = () => {
+      const triggerIceRestart = async () => {
+        const refreshPromise = this._waitForIceRefresh(1500);
         this.sendSignal({ type: 'ice:refresh' });
+        await refreshPromise;
         if (!isWhisper) {
+          if (!this.inVoice || this.peers.get(peer.uid) !== peer) return;
           this._renegotiatePeer(peer, { iceRestart: true });
         } else {
           try { pc.restartIce?.(); } catch {}
@@ -3753,10 +4248,18 @@
         pendingIce: [],
         makingOffer: false,
         ignoreOffer: false,
+        needsRenegotiate: false,
         iceRestartTimer: null,
       };
       this.peers.set(uid, peer);
       this._attachIceRecovery(peer, uid, false);
+
+      pc.onsignalingstatechange = () => {
+        if (pc.signalingState === 'stable' && peer.needsRenegotiate && !peer.makingOffer && this.inVoice && !peer.sfu) {
+          peer.needsRenegotiate = false;
+          this._renegotiatePeer(peer, { iceRestart: false });
+        }
+      };
 
       if (this.processedStream) {
         for (const track of this.processedStream.getAudioTracks()) {
@@ -3810,10 +4313,6 @@
 
       if (!this.inVoice) return;
       if (this.isSfuActive() || (this.topologyInfo?.topology === 'sfu' && this._sfuLib())) return;
-      if (this._micReadyPromise) {
-        try { await this._micReadyPromise; } catch {}
-      }
-      if (!this.inVoice || this.isSfuActive() || (this.topologyInfo?.topology === 'sfu' && this._sfuLib())) return;
       const peer = this._createPeer(fromUid);
       const polite = !this.selfUid || this.selfUid < fromUid;
       const offerCollision = peer.makingOffer || peer.pc.signalingState !== 'stable';
@@ -3853,6 +4352,7 @@
       if (!peer) return;
       try {
         await peer.pc.setRemoteDescription(new RTCSessionDescription(sdp));
+        peer.ignoreOffer = false;
         this._flushPendingIce(peer.pc, peer.pendingIce);
       } catch (err) {
         console.warn('[VoiceEngine] handleAnswer failed:', err);
@@ -3927,6 +4427,12 @@
       if (navigator.mediaDevices?.removeEventListener && this._onDeviceChange) {
         try { navigator.mediaDevices.removeEventListener('devicechange', this._onDeviceChange); } catch {}
       }
+      if (typeof document !== 'undefined' && this._onUserGesture) {
+        try {
+          document.removeEventListener('pointerdown', this._onUserGesture, { capture: true });
+          document.removeEventListener('keydown', this._onUserGesture, { capture: true });
+        } catch {}
+      }
       this.leaveRoom();
       this.leaveAllWhispers();
       this.endTest();
@@ -3941,6 +4447,11 @@
       try { this.outputLimiter?.disconnect(); } catch {}
       this.outputLimiter = null;
       this._outputLimiterCtx = null;
+      this._audioCtxSinkId = '';
+      if (this.captureCtx) {
+        try { this.captureCtx.close(); } catch {}
+        this.captureCtx = null;
+      }
       if (this.audioCtx) {
         try { this.audioCtx.close(); } catch {}
         this.audioCtx = null;

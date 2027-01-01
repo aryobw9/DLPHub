@@ -81,8 +81,11 @@ export function attachWebSocket(
   socket.allowHalfOpen = false;
 
   let closed = false;
+  let closeNotified = false;
   let alive = true;
-  let rx = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
+  let rx = Buffer.alloc(0);
+  let rxChunks = head && head.length ? [Buffer.from(head)] : [];
+  let rxTotal = rxChunks.length ? rxChunks[0].length : 0;
   let fragOpcode = 0;
   let fragChunks = [];
   let fragBytes = 0;
@@ -90,7 +93,25 @@ export function attachWebSocket(
   const currentLimit = () => (typeof getMaxPayload === 'function' ? getMaxPayload() : maxPayload);
 
   function notifyClose() {
+    if (closeNotified) return;
+    closeNotified = true;
     if (onClose) onClose();
+  }
+
+  function notifyCloseDeferred() {
+    if (closeNotified) return;
+    queueMicrotask(() => notifyClose());
+  }
+
+  function coalesceRx() {
+    if (rxChunks.length === 0) return;
+    if (rx.length === 0) {
+      rx = rxChunks.length === 1 ? rxChunks[0] : Buffer.concat(rxChunks, rxTotal);
+    } else {
+      rx = Buffer.concat([rx, ...rxChunks], rx.length + rxTotal);
+    }
+    rxChunks = [];
+    rxTotal = 0;
   }
 
   function terminateSocket() {
@@ -100,12 +121,26 @@ export function attachWebSocket(
   const conn = {
     isAlive: () => alive && !closed,
     isClosed: () => closed,
-    sendRaw(opcode, buf) {
-      if (closed || socket.destroyed) return;
+    sendEncoded(frameBuf) {
+      if (closed || socket.destroyed || socket.writableEnded) return;
       if (socket.writableLength > MAX_WRITE_BUFFER) {
         closed = true;
         terminateSocket();
-        notifyClose();
+        notifyCloseDeferred();
+        return;
+      }
+      try {
+        socket.write(frameBuf);
+      } catch (err) {
+        if (onError) onError(err);
+      }
+    },
+    sendRaw(opcode, buf) {
+      if (closed || socket.destroyed || socket.writableEnded) return;
+      if (socket.writableLength > MAX_WRITE_BUFFER) {
+        closed = true;
+        terminateSocket();
+        notifyCloseDeferred();
         return;
       }
       try {
@@ -115,7 +150,7 @@ export function attachWebSocket(
       }
     },
     sendJson(obj) {
-      if (closed || socket.destroyed) return;
+      if (closed || socket.destroyed || socket.writableEnded) return;
       try {
         const buf = Buffer.from(JSON.stringify(obj), 'utf8');
         this.sendRaw(0x01, buf);
@@ -124,7 +159,7 @@ export function attachWebSocket(
       }
     },
     ping() {
-      if (closed || socket.destroyed) return;
+      if (closed || socket.destroyed || socket.writableEnded) return;
       alive = false;
       this.sendRaw(0x09, Buffer.alloc(0));
     },
@@ -136,11 +171,13 @@ export function attachWebSocket(
         const payload = Buffer.allocUnsafe(2 + rBuf.length);
         payload.writeUInt16BE(code, 0);
         rBuf.copy(payload, 2);
-        socket.write(encodeFrame(0x08, payload));
+        if (!socket.destroyed && !socket.writableEnded) {
+          socket.write(encodeFrame(0x08, payload));
+        }
       } catch {}
       try { socket.end(); } catch {}
       setTimeout(terminateSocket, 250).unref?.();
-      notifyClose();
+      notifyCloseDeferred();
     },
   };
 
@@ -158,6 +195,7 @@ export function attachWebSocket(
   }
 
   function processBuffer() {
+    coalesceRx();
     while (!closed && rx.length >= 2) {
       const b0 = rx[0];
       const b1 = rx[1];
@@ -254,7 +292,7 @@ export function attachWebSocket(
           closed = true;
           try { socket.end(encodeFrame(0x08, Buffer.alloc(0))); } catch {}
           setTimeout(terminateSocket, 250).unref?.();
-          notifyClose();
+          notifyCloseDeferred();
         }
         return;
       }
@@ -305,12 +343,14 @@ export function attachWebSocket(
 
   function handleData(chunk) {
     if (closed) return;
-    rx = rx.length ? Buffer.concat([rx, chunk]) : chunk;
+    if (!chunk || chunk.length === 0) return;
+    rxChunks.push(chunk);
+    rxTotal += chunk.length;
     const limit = currentLimit();
-    if (rx.length > limit + 16) {
+    if (rx.length + rxTotal > limit + 16) {
       // Check header early in case an attacker drips huge declared frame headers
       processBuffer();
-      if (!closed && rx.length > limit + 16) {
+      if (!closed && rx.length + rxTotal > limit + 16) {
         failProtocol(1009, 'Payload too large');
       }
       return;
@@ -341,10 +381,10 @@ export function attachWebSocket(
     }
   });
 
-  if (rx.length) {
+  if (rxChunks.length) {
     // Run after caller assigns client.conn so onMessage sees the live connection handle.
     queueMicrotask(() => {
-      if (!closed && rx.length) processBuffer();
+      if (!closed && (rx.length || rxChunks.length)) processBuffer();
     });
   }
 

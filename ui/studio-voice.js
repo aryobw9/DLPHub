@@ -23,7 +23,7 @@
   const BANNER_RULES_KEY = 'dlp_banner_rules_v1';
   const REC_CODE_KEY = 'dlp_rec_code_v1';
   const ONBOARDING_KEY = 'dlp_onboarding_done_v1';
-  const VALID_NS_ENGINES = new Set(['none', 'webrtc', 'dlp_spectral', 'rnnoise']);
+  const VALID_NS_ENGINES = new Set(['none', 'webrtc', 'dlp_spectral', 'rnnoise', 'deepfilter']);
   const VALID_CAPTURE_PROFILES = new Set(['auto', 'wasapi', 'directsound']);
 
   const ASCII_PRESETS = {
@@ -350,7 +350,7 @@
     merged.soundboardVolume = Math.max(0, Math.min(1, Number(merged.soundboardVolume ?? 0.55)));
     merged.pttReleaseDelayEnabled = Boolean(merged.releaseDelayEnabled);
     merged.pttReleaseDelayMs = Math.round(Math.max(0, Math.min(5, Number(merged.releaseDelaySec ?? 0.1))) * 1000);
-    merged.pttWithVad = false;
+    merged.pttWithVad = Boolean(merged.pttAddVad);
     return merged;
   }
 
@@ -490,6 +490,10 @@
     muted: false,
     deafened: false,
     afk: false,
+    micStatus: 'idle',
+    micErrorDetail: '',
+    _joinSafetyTimer: null,
+    _voiceMsgQueue: Promise.resolve(),
     priorityActive: true,
     serverMod: { serverMuted: false, serverDeafened: false, timeoutUntil: 0 },
     whispering: false,
@@ -1390,14 +1394,14 @@
 
   function buildEngineAudioPayload() {
     const a = st.audio;
-    const rawNs = Number(a.noiseStrength ?? 94);
+    const rawNs = Number(a.noiseStrength ?? 45);
     const ns01 = rawNs > 1 ? Math.max(0, Math.min(1, rawNs / 100)) : Math.max(0, Math.min(1, rawNs));
     return {
       ...a,
       noiseStrength: ns01,
       pttReleaseDelayEnabled: Boolean(a.releaseDelayEnabled),
       pttReleaseDelayMs: Math.round(Math.max(0, Math.min(5, Number(a.releaseDelaySec ?? 0.1))) * 1000),
-      pttWithVad: false,
+      pttWithVad: Boolean(a.pttAddVad),
       captureModeProfile: VALID_CAPTURE_PROFILES.has(a.captureModeProfile) ? a.captureModeProfile : 'auto',
       soundboardMuted: Boolean(a.soundboardMuted),
       soundboardVolume: Math.max(0, Math.min(1, Number(a.soundboardVolume ?? 0.55))),
@@ -1527,7 +1531,7 @@
   }
 
   // Lightweight dynamic dialog (used for channel password prompt, bulk move, ban reason, role editor quick actions)
-  function showQuickDialog({ title, bodyHtml, onMount, confirmLabel = 'Confirm', cancelLabel = 'Cancel', danger = false, onConfirm }) {
+  function showQuickDialog({ title, bodyHtml, onMount, confirmLabel = 'Confirm', cancelLabel = 'Cancel', danger = false, onConfirm, onCancel }) {
     $('dlp-quick-modal')?.remove();
     const bg = document.createElement('div');
     bg.id = 'dlp-quick-modal';
@@ -1548,13 +1552,17 @@
       </div>`;
     ($('app-root') || document.body).appendChild(bg);
     const close = () => bg.remove();
+    const cancel = () => {
+      close();
+      if (typeof onCancel === 'function') onCancel();
+    };
     let qDownOnBg = false;
     bg.addEventListener('mousedown', (e) => { qDownOnBg = e.target === bg; });
     bg.addEventListener('click', (e) => {
-      if (e.target === bg && qDownOnBg) close();
+      if (e.target === bg && qDownOnBg) cancel();
       qDownOnBg = false;
     });
-    bg.querySelectorAll('[data-qclose]').forEach((b) => { b.onclick = close; });
+    bg.querySelectorAll('[data-qclose]').forEach((b) => { b.onclick = cancel; });
     if (typeof onMount === 'function') onMount(bg, close);
     const okBtn = $('dlp-q-ok');
     if (okBtn) {
@@ -1724,16 +1732,28 @@
 
     const micLocked = isMicLocked();
     const deafLocked = isDeafLocked();
+    const noMic = Boolean(!micLocked && st.joinedChannelId && st.micStatus && st.micStatus !== 'ok' && st.micStatus !== 'idle');
     const micBtn = $('btn-mic');
     if (micBtn) {
-      const micKey = micLocked ? 'srv' : (st.muted ? 'muted' : 'on');
+      const micKey = micLocked ? 'srv' : (noMic ? `nomic:${st.micStatus}` : (st.muted ? 'muted' : 'on'));
       if (st._lastMicKey !== micKey) {
         st._lastMicKey = micKey;
-        micBtn.innerHTML = micLocked ? UI_SVG.srvMuted : (st.muted ? SVG.muted : SVG.mic);
+        micBtn.innerHTML = micLocked ? UI_SVG.srvMuted : ((noMic || st.muted) ? SVG.muted : SVG.mic);
       }
-      micBtn.classList.toggle('muted', st.muted || micLocked);
+      micBtn.dataset.micStatus = st.micStatus || 'idle';
+      micBtn.classList.toggle('muted', st.muted || micLocked || noMic);
       micBtn.classList.toggle('mod-locked', micLocked);
-      micBtn.title = micLocked ? `Locked: ${lockReasonText()}` : (st.muted ? 'Unmute Mic' : 'Mute Mic');
+      micBtn.classList.toggle('listen-only', noMic);
+      const noMicTitles = {
+        no_device: 'Listen-Only · No Mic (click to retry)',
+        denied: 'Mic Blocked (click to retry)',
+        busy: 'Mic Busy (click to retry)',
+        insecure_context: 'Mic Unavailable · HTTPS required (click to retry)',
+        error: 'Mic Error (click to retry)',
+      };
+      micBtn.title = micLocked
+        ? `Locked: ${lockReasonText()}`
+        : (noMic ? (noMicTitles[st.micStatus] || 'Listen-Only (click to retry)') : (st.muted ? 'Unmute Mic' : 'Mute Mic'));
     }
     const deafBtn = $('btn-deaf');
     if (deafBtn) {
@@ -3840,8 +3860,35 @@
   }
 
   // ---------- Voice Controls ----------
+  function micStatusToastText(status) {
+    switch (status) {
+      case 'no_device': return 'Listen-only mode — no microphone detected.';
+      case 'denied': return 'Microphone permission denied — check Windows/browser mic settings.';
+      case 'busy': return 'Microphone is busy or used by another app.';
+      case 'insecure_context': return 'Microphone unavailable — HTTPS or localhost is required.';
+      default: return 'Microphone unavailable — check audio settings.';
+    }
+  }
+
+  function clearJoinPending(revertOptimistic = false) {
+    clearTimeout(st._joinSafetyTimer);
+    st._joinSafetyTimer = null;
+    if (revertOptimistic && st.joiningChannelId && st.self?.uid) {
+      const curPres = st.online.get(st.self.uid);
+      if (curPres && curPres.channel_id === st.joiningChannelId) {
+        curPres.channel_id = st.prevJoinChannelId || null;
+      }
+    }
+    st.joiningChannelId = null;
+    st.prevJoinChannelId = null;
+  }
+
   function joinVoice(chId, password = '') {
     if (!chId) return;
+    if (!st.ws || st.ws.readyState !== WebSocket.OPEN) {
+      toast('Voice server disconnected — reconnecting…', 'warn');
+      return;
+    }
     if (st.joinedChannelId === chId && !st.joiningChannelId && !password) return;
     st.manualLeavePending = false;
     st.voiceServerId = st.activeServerId || 'main';
@@ -3855,6 +3902,16 @@
       else st.online.set(st.self.uid, { uid: st.self.uid, channel_id: chId, nickname: st.self.nickname || 'Player' });
       renderTree();
     }
+    clearTimeout(st._joinSafetyTimer);
+    st._joinSafetyTimer = setTimeout(() => {
+      st._joinSafetyTimer = null;
+      if (st.joiningChannelId === chId && st.joinedChannelId !== chId) {
+        clearJoinPending(true);
+        renderSelfBar();
+        renderTree();
+        toast('Timed out joining voice channel — please try again.', 'warn');
+      }
+    }, 15000);
     send({ type: 'voice:join', channel_id: chId, password, sfu_capable: Boolean(window.LivekitClient) });
   }
 
@@ -5233,7 +5290,9 @@
     send({ type: 'voice:leave' });
     st.voiceEngine?.leaveRoom();
     st.joinedChannelId = null;
-    st.joiningChannelId = null;
+    clearJoinPending(false);
+    st.micStatus = 'idle';
+    st.micErrorDetail = '';
     st.voiceServerId = null;
     renderVoiceServerPill();
     renderServerSwitcher();
@@ -5246,6 +5305,23 @@
   function toggleMute() {
     if (isMicLocked()) {
       toast(lockReasonText());
+      return;
+    }
+    if (st.joinedChannelId && st.micStatus && st.micStatus !== 'ok' && st.micStatus !== 'idle') {
+      toast('Checking microphone…');
+      st.voiceEngine?.retryMic?.().then((ok) => {
+        if (ok) {
+          st.muted = false;
+          st.voiceEngine?.setMuted(false);
+          send({ type: 'voice:state', muted: false, deafened: st.deafened, afk: st.afk, has_mic: true });
+          toast('Microphone connected!', 'ok');
+        } else {
+          toast(micStatusToastText(st.voiceEngine?.micStatus || st.micStatus), 'warn');
+        }
+        renderSelfBar();
+      }).catch(() => {
+        toast(micStatusToastText(st.micStatus), 'warn');
+      });
       return;
     }
     st.muted = !st.muted;
@@ -6264,19 +6340,30 @@
   }
 
   async function populateAudioDevices(requestPermission = false) {
-    try {
-      if (requestPermission && navigator.mediaDevices?.getUserMedia) {
+    let micProbeErr = null;
+    if (requestPermission && navigator.mediaDevices?.getUserMedia) {
+      try {
         const tmp = await navigator.mediaDevices.getUserMedia({ audio: true });
         tmp.getTracks().forEach((t) => t.stop());
+      } catch (err) {
+        micProbeErr = err;
       }
+    }
+    try {
       const { inputs, outputs } = st.voiceEngine ? await st.voiceEngine.listDevices() : { inputs: [], outputs: [] };
       renderAudioDeviceSelects(inputs, outputs);
       st.devicesLoaded = true;
       if (requestPermission) {
-        toast(`Detected ${inputs.length} input(s) & ${outputs.length} output(s).`);
+        if (micProbeErr && inputs.length === 0) {
+          toast(`No microphone detected — found ${outputs.length} output(s).`);
+        } else if (micProbeErr) {
+          toast(`Microphone permission denied — found ${outputs.length} output(s).`, 'warn');
+        } else {
+          toast(`Detected ${inputs.length} input(s) & ${outputs.length} output(s).`);
+        }
       }
-    } catch (err) {
-      if (requestPermission) toast('Microphone permission denied or unavailable.');
+    } catch {
+      if (requestPermission) toast('Could not enumerate audio devices.', 'warn');
     }
   }
 
@@ -9774,6 +9861,10 @@
       if (st.ws !== ws) return;
       st.connected = false;
       st.didAutoRejoin = false;
+      st._voiceMsgQueue = Promise.resolve();
+      clearJoinPending(true);
+      st.micStatus = 'idle';
+      st.micErrorDetail = '';
       setConnDot('offline');
       stopVoiceTelemetry();
       if (st.joinedChannelId) {
@@ -9782,6 +9873,7 @@
       }
       closeScreenStage(false);
       renderSelfBar();
+      renderTree();
       if (!st.wsBlocked) {
         const attempt = (st.wsRetryCount || 0) + 1;
         st.wsRetryCount = attempt;
@@ -9795,11 +9887,15 @@
       st.connected = false;
       setConnDot('offline');
     };
-    ws.onmessage = async (ev) => {
+    const VOICE_SERIAL_TYPES = new Set([
+      'voice:joined', 'voice:left', 'voice:peer_joined', 'voice:peer_left',
+      'voice:topology', 'sfu:token', 'sfu:token_unavailable',
+      'rtc:offer', 'rtc:answer', 'rtc:ice',
+      'screen:state', 'screen:watcher_joined', 'screen:watcher_left',
+      'screen:offer', 'screen:answer', 'screen:ice', 'screen:stopped',
+    ]);
+    const dispatchWsMessage = async (msg) => {
       if (st.ws !== ws) return;
-      let msg;
-      try { msg = JSON.parse(ev.data); } catch { return; }
-
       switch (msg.type) {
         case 'auth:challenge': {
           if (st.pendingLogin) {
@@ -10276,6 +10372,15 @@
             st.voiceEngine?.setSfuToken(msg);
           }
           break;
+        case 'sfu:token_unavailable':
+          if (msg.topology && typeof msg.topology === 'object') {
+            st.topology = { ...st.topology, ...msg.topology };
+            st.voiceEngine?.setTopology(msg.topology);
+            renderSelfBar();
+          } else {
+            console.warn('[voice] SFU token unavailable:', msg.reason || msg.error || 'unknown');
+          }
+          break;
         case 'user:updated':
           if (msg.user) {
             st.users.set(msg.user.uid, msg.user);
@@ -10373,6 +10478,8 @@
           }
           break;
         case 'voice:joined': {
+          clearTimeout(st._joinSafetyTimer);
+          st._joinSafetyTimer = null;
           const prevVoiceId = st.joinedChannelId;
           st.joinedChannelId = msg.channel_id;
           const joinedChObj = st.channels.find((c) => c.id === msg.channel_id);
@@ -10441,7 +10548,9 @@
           st.joinedChannelId = null;
           st.voiceChannelMeta = null;
           st.voiceServerId = null;
-          st.joiningChannelId = null;
+          clearJoinPending(false);
+          st.micStatus = 'idle';
+          st.micErrorDetail = '';
           renderVoiceServerPill();
           syncBotMusic();
           if (st.manualLeavePending || msg.reason === 'moved_device') {
@@ -10503,6 +10612,8 @@
           st.voiceEngine?.removePeer(msg.uid);
           break;
         case 'voice:password_required': {
+          clearTimeout(st._joinSafetyTimer);
+          st._joinSafetyTimer = null;
           showQuickDialog({
             title: 'Channel Password Required',
             bodyHtml: `<div class="muted-xs">${esc(msg.error || 'Enter password to join this voice channel:')}</div>
@@ -10512,6 +10623,11 @@
             onConfirm: () => {
               const pw = $('dlp-ch-pw-in')?.value ?? '';
               joinVoice(msg.channel_id, pw);
+            },
+            onCancel: () => {
+              clearJoinPending(true);
+              renderSelfBar();
+              renderTree();
             },
           });
           break;
@@ -10528,10 +10644,20 @@
             renderTree();
             break;
           }
+          const ok = await st.voiceEngine?.startWhisper(targets);
+          if (ok === false) {
+            st.whispering = false;
+            st.activeWhisperUids = [];
+            st.whisperTargetsCount = 0;
+            send({ type: 'whisper:stop' });
+            toast(micStatusToastText(st.voiceEngine?.micStatus || st.micStatus), 'warn');
+            renderWhisperBanner();
+            renderTree();
+            break;
+          }
           st.whispering = true;
           st.activeWhisperUids = targets;
           st.whisperTargetsCount = targets.length;
-          await st.voiceEngine?.startWhisper(targets);
           renderWhisperBanner();
           renderTree();
           break;
@@ -10777,10 +10903,9 @@
           }
           break;
         case 'error':
-          if (st.joiningChannelId && st.self?.uid) {
-            const curPres = st.online.get(st.self.uid);
-            if (curPres) curPres.channel_id = st.prevJoinChannelId || null;
-            st.joiningChannelId = null;
+          if (st.joiningChannelId) {
+            clearJoinPending(true);
+            renderSelfBar();
             renderTree();
           }
           if (msg.client_nonce) {
@@ -10792,6 +10917,18 @@
           }
           if (msg.message) toast(msg.message);
           break;
+      }
+    };
+    ws.onmessage = (ev) => {
+      if (st.ws !== ws) return;
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (VOICE_SERIAL_TYPES.has(msg.type)) {
+        st._voiceMsgQueue = st._voiceMsgQueue
+          .then(() => dispatchWsMessage(msg))
+          .catch((err) => console.warn('[ws] voice queue error:', err));
+      } else {
+        dispatchWsMessage(msg).catch((err) => console.warn('[ws] message error:', err));
       }
     };
   }
@@ -11784,7 +11921,11 @@
       if (st.voiceEngine?.testing) {
         stopVadTest();
       } else {
-        await st.voiceEngine?.beginTest();
+        const ok = await st.voiceEngine?.beginTest();
+        if (ok === false) {
+          toast(micStatusToastText(st.voiceEngine?.micStatus || st.micStatus), 'warn');
+          return;
+        }
         const btn = $('btn-begin-test');
         if (btn) btn.textContent = 'Stop Test';
       }
@@ -11792,10 +11933,10 @@
 
     // Noise cancellation 4-level segmented control (Off / Soft / Medium / Heavy)
     const NS_PRESETS = {
-      off:    { nsEngine: 'none',       noiseStrength: 0,   typingAttenuation: false },
-      soft:   { nsEngine: 'webrtc',     noiseStrength: 45,  typingAttenuation: false },
-      medium: { nsEngine: 'rnnoise',    noiseStrength: 80,  typingAttenuation: false },
-      heavy:  { nsEngine: 'deepfilter', noiseStrength: 100, typingAttenuation: false },
+      off:    { nsEngine: 'none',       noiseStrength: 0 },
+      soft:   { nsEngine: 'webrtc',     noiseStrength: 45 },
+      medium: { nsEngine: 'rnnoise',    noiseStrength: 80 },
+      heavy:  { nsEngine: 'deepfilter', noiseStrength: 100 },
     };
     document.querySelectorAll('#vo-ns-seg [data-ns]').forEach((b) => {
       b.addEventListener('click', () => {
@@ -11803,7 +11944,6 @@
         st.audio.nsEngine = p.nsEngine;
         st.audio.noiseSuppression = p.nsEngine !== 'none';
         st.audio.noiseStrength = p.noiseStrength;
-        st.audio.typingAttenuation = p.typingAttenuation;
         saveAudioPrefs();
         syncSettingsControls();
       });
@@ -11843,7 +11983,7 @@
     $('btn-adv-reset-voice')?.addEventListener('click', () => {
       showQuickDialog({
         title: 'Reset voice settings',
-        message: 'Reset audio, capture, and hotkey preferences to defaults?',
+        bodyHtml: '<div class="muted-sm">Reset audio, capture, and hotkey preferences to defaults?</div>',
         confirmLabel: 'Reset',
         onConfirm: () => {
           try {
@@ -13089,6 +13229,14 @@
           else if (outputLost) toast('Output device disconnected — switched to Default Speakers.');
         },
         onSpeakingChange: (speaking) => send({ type: 'voice:state', speaking }),
+        onMicStatusChange: (status, detail) => {
+          st.micStatus = status || 'idle';
+          st.micErrorDetail = detail || '';
+          if (st.joinedChannelId) {
+            send({ type: 'voice:state', has_mic: st.micStatus === 'ok' });
+          }
+          renderSelfBar();
+        },
         onPeerSpeaking: (uid, speaking) => {
           const p = st.online.get(uid);
           if (p) { p.speaking = speaking; patchPresenceInTree(uid, p); }
@@ -13218,6 +13366,7 @@
       try {
         if (window.__TAURI__?.event?.listen) {
           window.__TAURI__.event.listen('voice-hotkey', (ev) => {
+            if (st.listeningHotkey) return;
             const action = ev.payload?.action;
             const pressed = Boolean(ev.payload?.pressed);
             if (action) handleHotkeyAction(action, pressed);

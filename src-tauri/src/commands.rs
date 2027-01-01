@@ -1387,7 +1387,7 @@ pub async fn start_screen_audio_cmd(
         crate::screen_audio::start_screen_audio(source_id, on_audio)
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("Screen audio task failed: {e}"))?
 }
 
 #[tauri::command]

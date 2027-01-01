@@ -35,7 +35,8 @@ mod win {
     use std::time::{Duration, Instant};
     use tauri::ipc::{Channel, InvokeResponseBody};
     use windows_sys::core::GUID;
-    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
 
     const COINIT_MULTITHREADED: u32 = 0x0;
@@ -49,6 +50,7 @@ mod win {
 
     const AUDCLNT_SHAREMODE_SHARED: i32 = 0;
     const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0002_0000;
+    const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x0004_0000;
     const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x8000_0000;
     const AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
     const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
@@ -132,6 +134,18 @@ mod win {
         n_block_align: u16,
         w_bits_per_sample: u16,
         cb_size: u16,
+    }
+
+    struct HandleGuard(HANDLE);
+    unsafe impl Send for HandleGuard {}
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
     }
 
     #[link(name = "ole32")]
@@ -320,7 +334,7 @@ mod win {
         }
         let _co_guard = CoGuard(did_init);
 
-        let setup_res = (|| -> Result<(ComPtr, ComPtr), String> {
+        let setup_res = (|| -> Result<(ComPtr, ComPtr, Option<HandleGuard>), String> {
             let params = AudioClientActivationParams {
                 activation_type: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
                 process_loopback_params: AudioClientProcessLoopbackParams {
@@ -432,23 +446,56 @@ mod win {
                 *const GUID,
             ) -> i32 = std::mem::transmute(vtable_fn(client_guard.0, 3));
 
-            let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+            let base_flags = AUDCLNT_STREAMFLAGS_LOOPBACK
                 | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-            let init_hr = initialize(
-                client_guard.0,
-                AUDCLNT_SHAREMODE_SHARED,
-                flags,
-                500_000,
-                0,
-                &wfx,
-                std::ptr::null(),
-            );
-            if init_hr < 0 {
-                return Err(format!(
-                    "IAudioClient::Initialize failed (0x{:08X})",
-                    init_hr as u32
-                ));
+            let mut event_guard: Option<HandleGuard> = None;
+
+            let evt = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            let ev_init_hr = if !evt.is_null() {
+                initialize(
+                    client_guard.0,
+                    AUDCLNT_SHAREMODE_SHARED,
+                    base_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    500_000,
+                    0,
+                    &wfx,
+                    std::ptr::null(),
+                )
+            } else {
+                -1
+            };
+            if ev_init_hr >= 0 {
+                let guard = HandleGuard(evt);
+                let set_event_handle: unsafe extern "system" fn(*mut c_void, HANDLE) -> i32 =
+                    std::mem::transmute(vtable_fn(client_guard.0, 13));
+                let set_hr = set_event_handle(client_guard.0, guard.0);
+                if set_hr < 0 {
+                    return Err(format!(
+                        "IAudioClient::SetEventHandle failed (0x{:08X})",
+                        set_hr as u32
+                    ));
+                }
+                event_guard = Some(guard);
+            } else {
+                if !evt.is_null() {
+                    CloseHandle(evt);
+                }
+                let init_hr = initialize(
+                    client_guard.0,
+                    AUDCLNT_SHAREMODE_SHARED,
+                    base_flags,
+                    500_000,
+                    0,
+                    &wfx,
+                    std::ptr::null(),
+                );
+                if init_hr < 0 {
+                    return Err(format!(
+                        "IAudioClient::Initialize failed (0x{:08X})",
+                        init_hr as u32
+                    ));
+                }
             }
 
             let get_service: unsafe extern "system" fn(
@@ -466,6 +513,10 @@ mod win {
                 ));
             }
 
+            if AUDIO_STOP.load(Ordering::Relaxed) || AUDIO_GEN.load(Ordering::Relaxed) != my_gen {
+                return Err("Audio capture start cancelled".into());
+            }
+
             let start_fn: unsafe extern "system" fn(*mut c_void) -> i32 =
                 std::mem::transmute(vtable_fn(client_guard.0, 10));
             let start_hr = start_fn(client_guard.0);
@@ -476,13 +527,13 @@ mod win {
                 ));
             }
 
-            Ok((client_guard, cap_guard))
+            Ok((client_guard, cap_guard, event_guard))
         })();
 
-        let (client_guard, cap_guard) = match setup_res {
-            Ok(pair) => {
+        let (client_guard, cap_guard, event_guard) = match setup_res {
+            Ok(triple) => {
                 let _ = ready_tx.send(Ok(()));
-                pair
+                triple
             }
             Err(err) => {
                 let _ = ready_tx.send(Err(err));
@@ -563,7 +614,11 @@ mod win {
                 }
                 let _ = rel_buf(cap_guard.0, frames_read);
             }
-            std::thread::sleep(Duration::from_millis(if sent_any { 4 } else { 10 }));
+            if let Some(ref evt) = event_guard {
+                WaitForSingleObject(evt.0, 40);
+            } else {
+                std::thread::sleep(Duration::from_millis(if sent_any { 4 } else { 10 }));
+            }
         }
 
         let _ = stop_fn(client_guard.0);
@@ -600,6 +655,16 @@ mod win {
                 *AUDIO_THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
                 Err("Timed out initializing WASAPI loopback".into())
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::WaveFormatEx;
+
+        #[test]
+        fn wave_format_ex_size_is_18() {
+            assert_eq!(std::mem::size_of::<WaveFormatEx>(), 18);
         }
     }
 }

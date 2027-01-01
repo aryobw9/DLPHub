@@ -179,6 +179,27 @@ export function createBotEngine({
     return isBotEnabledGlobal() && Boolean(bot.manualOnline);
   }
 
+  function getChannelFast(chId) {
+    const id = String(chId || '').trim();
+    if (!id) return null;
+    if (typeof store.getChannelById === 'function') return store.getChannelById(id);
+    return store.listChannels('main').find((c) => c.id === id) || null;
+  }
+
+  function isValidMainVoiceChannel(chId) {
+    const ch = getChannelFast(chId);
+    return Boolean(ch && (ch.server_id || 'main') === 'main' && ch.kind === 'voice');
+  }
+
+  function resolveBotChannelId(bot) {
+    if (bot.channelId && getChannelFast(bot.channelId)) return bot.channelId;
+    if (bot.homeCid && getChannelFast(bot.homeCid)) return bot.homeCid;
+    const fallback = store.listChannels('main').find((c) => c.is_default && c.kind === 'voice')?.id
+      || store.listChannels('main').find((c) => c.kind === 'voice')?.id
+      || bot.homeCid;
+    return String(fallback || '');
+  }
+
   function listBots() {
     const channels = new Map(store.listChannels().map((c) => [c.id, c.name]));
     const musicMap = getConfig().bot_music || {};
@@ -225,10 +246,15 @@ export function createBotEngine({
       if (!b.manualOnline) continue;
       const music = musicMap[b.id] || null;
       const isPlaying = Boolean(music && music.enabled && music.track_url);
+      const validChannelId = resolveBotChannelId(b);
+      if (validChannelId && validChannelId !== b.channelId) {
+        b.channelId = validChannelId;
+        b.followingUid = null;
+      }
       list.push({
         uid: b.uid,
         nickname: b.name,
-        channel_id: b.channelId,
+        channel_id: validChannelId,
         muted: Boolean(b.muted),
         deafened: Boolean(b.deafened),
         afk: false,
@@ -339,8 +365,8 @@ export function createBotEngine({
     const id = String(botIdOrUid || '').replace(/^bot:/, '');
     const bot = bots.get(id);
     if (!bot) return { ok: false, error: 'Virtual bot not found.' };
-    const dest = store.listChannels().find((c) => c.id === String(targetChannelId) && c.kind === 'voice');
-    if (!dest) return { ok: false, error: 'Destination voice channel not found.' };
+    const dest = getChannelFast(targetChannelId);
+    if (!dest || dest.kind !== 'voice') return { ok: false, error: 'Destination voice channel not found.' };
     bot.followingUid = null;
     bot.channelId = dest.id;
     broadcastPresence();
@@ -407,8 +433,8 @@ export function createBotEngine({
       return { ok: true, deleted: id };
     }
     if (act === 'move') {
-      const dest = store.listChannels().find((c) => c.id === String(channelId) && c.kind === 'voice');
-      if (!dest) return { ok: false, error: 'Destination voice channel not found.' };
+      const dest = getChannelFast(channelId);
+      if (!dest || dest.kind !== 'voice') return { ok: false, error: 'Destination voice channel not found.' };
       clearSnapTimer(bot);
       bot.followingUid = null;
       bot.channelId = dest.id;
@@ -421,8 +447,8 @@ export function createBotEngine({
       if (act === 'spawn') {
         bot.manualOnline = true;
         if (profiles[id]) profiles[id] = { ...profiles[id], enabled: true };
-        const validCh = store.listChannels().some((c) => c.id === bot.channelId && c.kind === 'voice');
-        if (!validCh) bot.channelId = bot.homeCid;
+        const validCh = getChannelFast(bot.channelId);
+        if (!validCh || validCh.kind !== 'voice') bot.channelId = resolveBotChannelId({ ...bot, channelId: bot.homeCid });
       } else if (act === 'despawn') {
         clearSnapTimer(bot);
         bot.manualOnline = false;
@@ -536,7 +562,10 @@ export function createBotEngine({
     let target = null;
     for (const fUid of followSet) {
       const c = clients.get(fUid);
-      if (c && c.channelId) { target = c; break; }
+      if (c && c.channelId && isValidMainVoiceChannel(c.channelId)) {
+        target = c;
+        break;
+      }
     }
     let changed = false;
     for (const b of bots.values()) {
@@ -544,7 +573,10 @@ export function createBotEngine({
       if (!b.follow || !target) {
         if (b.followingUid) {
           b.followingUid = null;
-          if (b.sticky && b.channelId !== b.homeCid) b.channelId = b.homeCid;
+          if (b.sticky && b.channelId !== b.homeCid) b.channelId = resolveBotChannelId({ ...b, channelId: b.homeCid });
+          changed = true;
+        } else if (b.channelId && !getChannelFast(b.channelId)) {
+          b.channelId = resolveBotChannelId(b);
           changed = true;
         }
         continue;

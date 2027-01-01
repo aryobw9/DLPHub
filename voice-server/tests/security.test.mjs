@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { createVoiceDb } from '../db.mjs';
 import { attachWebSocket } from '../ws-frame.mjs';
 import {
+  createHostTelemetrySampler,
   createShedController,
   parseMemAvailableMb,
   parseProcNetDevTxBytes,
@@ -1114,6 +1115,317 @@ describe('Wave 2A multi-server & global vs. server roles isolation', () => {
       gOwner.ws.close();
       sOwner.ws.close();
       member.ws.close();
+    }
+  });
+});
+
+describe('Phase 1-3 voice audit regression tests', () => {
+  test('db.mjs caches getChannelById & evaluateChannelPerm and invalidates on writes', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dlp-db-cache-'));
+    const store = createVoiceDb(path.join(tmpDir, 'test.db'));
+    try {
+      store.upsertUserOnAuth({ uid: 'CACHE_USER_000001', nickname: 'CacheHero', public_key: 'CK1', public_fingerprint: 'cfp1' });
+      const role = store.createRole({ id: 'cache-role', name: 'CacheRole', category: 'fun', color: '#38bdf8' });
+      const ch = store.createChannel({ name: 'Cache Room', kind: 'voice' });
+      assert.equal(store.getChannelById(ch.id)?.name, 'Cache Room');
+
+      store.updateChannel(ch.id, { name: 'Cache Room v2' });
+      assert.equal(store.getChannelById(ch.id)?.name, 'Cache Room v2');
+
+      store.validateAndSetRoles('CACHE_USER_000001', ['16', role.id]);
+      assert.equal(store.evaluateChannelPerm('CACHE_USER_000001', ch.id, 'speak'), 'inherit');
+
+      store.setChannelPermissions(ch.id, [{ role_id: role.id, perm_key: 'speak', mode: 'deny' }]);
+      assert.equal(store.evaluateChannelPerm('CACHE_USER_000001', ch.id, 'speak'), 'deny');
+
+      // Removing role invalidates user_roles cache immediately.
+      store.validateAndSetRoles('CACHE_USER_000001', ['16']);
+      assert.equal(store.evaluateChannelPerm('CACHE_USER_000001', ch.id, 'speak'), 'inherit');
+
+      // Re-adding role and granting owner permission on role invalidates power cache.
+      store.validateAndSetRoles('CACHE_USER_000001', ['16', role.id]);
+      assert.equal(store.evaluateChannelPerm('CACHE_USER_000001', ch.id, 'speak'), 'deny');
+      store.updateRole(role.id, { category: 'power', permissions: { owner: true, power_level: 100 } });
+      assert.equal(store.evaluateChannelPerm('CACHE_USER_000001', ch.id, 'speak'), 'allow');
+
+      // Deleting role invalidates both role and channel_permissions caches.
+      store.deleteRole(role.id);
+      assert.equal(store.evaluateChannelPerm('CACHE_USER_000001', ch.id, 'speak'), 'inherit');
+
+      // getServerMember exposes per-server moderation flags.
+      store.setServerMemberVoiceMod('main', 'CACHE_USER_000001', { server_muted: true, server_deafened: false, timeout_until: 0 });
+      const member = store.getServerMember('main', 'CACHE_USER_000001');
+      assert.equal(member?.server_muted, true);
+      assert.equal(member?.server_deafened, false);
+
+      store.deleteChannel(ch.id);
+      assert.equal(store.getChannelById(ch.id), null);
+    } finally {
+      store.db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('sfu-shed.mjs pins auto-detected NIC across counter crossover', (t) => {
+    let call = 0;
+    const origNow = Date.now;
+    let fakeNow = 1_000_000;
+    t.mock.method(Date, 'now', () => fakeNow);
+    t.mock.method(fs, 'readFileSync', (p) => {
+      if (p === '/proc/stat') {
+        return call === 0
+          ? 'cpu  100 0 0 900 0 0 0 0\n'
+          : 'cpu  150 0 0 950 0 0 0 0\n';
+      }
+      if (p === '/proc/meminfo') {
+        return 'MemAvailable: 2048000 kB\n';
+      }
+      if (p === '/proc/net/dev') {
+        if (call === 0) {
+          return (
+            'ens160: 0 0 0 0 0 0 0 0 10000000 0\n' +
+            'ens192: 0 0 0 0 0 0 0 0 5000000 0\n'
+          );
+        }
+        // ens192 overtakes ens160; pinned ens160 must still compute txMbps.
+        return (
+          'ens160: 0 0 0 0 0 0 0 0 12500000 0\n' +
+          'ens192: 0 0 0 0 0 0 0 0 99000000 0\n'
+        );
+      }
+      return '';
+    });
+
+    try {
+      const readMetrics = createHostTelemetrySampler({ iface: '' });
+      const m1 = readMetrics();
+      assert.equal(m1.iface, 'ens160');
+      assert.equal(m1.txMbps, null);
+
+      call = 1;
+      fakeNow += 1000;
+      const m2 = readMetrics();
+      assert.equal(m2.iface, 'ens160');
+      assert.equal(m2.txMbps, 20); // 2.5MB * 8 / 1s = 20 Mbps
+    } finally {
+      Date.now = origNow;
+    }
+  });
+
+  test('ws-frame.mjs handles chunked 1-byte drips and defers onClose from conn.close()', async () => {
+    const received = [];
+    let closedSync = null;
+    let activeConn = null;
+    let closeCount = 0;
+
+    const srv = http.createServer();
+    srv.on('upgrade', (req, socket, head) => {
+      activeConn = attachWebSocket(req, socket, head, {
+        onMessage: (text) => received.push(text),
+        onClose: () => { closeCount++; },
+      });
+    });
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const port = srv.address().port;
+
+    const key = crypto.randomBytes(16).toString('base64');
+    const sock = net.connect(port, '127.0.0.1');
+    try {
+      await new Promise((resolve) => sock.once('connect', resolve));
+      sock.write(
+        `GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`
+      );
+      await new Promise((resolve) => sock.once('data', resolve));
+
+      const msgText = JSON.stringify({ type: 'ping', data: 'chunked-hello-world-12345' });
+      const frame = makeMaskedFrame(0x01, Buffer.from(msgText, 'utf8'));
+      for (let i = 0; i < frame.length; i++) {
+        sock.write(frame.subarray(i, i + 1));
+      }
+
+      const gotMsg = await new Promise((resolve) => {
+        const deadline = Date.now() + 2000;
+        const t = setInterval(() => {
+          if (received.length) { clearInterval(t); resolve(received[0]); }
+          else if (Date.now() > deadline) { clearInterval(t); resolve(null); }
+        }, 10);
+      });
+      assert.equal(gotMsg, msgText);
+
+      const beforeClose = closeCount;
+      activeConn.close(1000, 'test deferred');
+      closedSync = closeCount > beforeClose;
+      assert.equal(closedSync, false, 'onClose must be deferred via microtask');
+
+      await new Promise((resolve) => queueMicrotask(() => setTimeout(resolve, 20)));
+      assert.equal(closeCount, 1);
+    } finally {
+      sock.destroy();
+      srv.close();
+    }
+  });
+
+  test('server enforces has_mic, sfu:token_unavailable, ttl_sec/canSubscribe, legacy SFU rejection, cross-server mod, channel delete eviction, whisper & screen guards', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dlp-srv-audit-'));
+    const probe = net.createServer();
+    await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+    const port = probe.address().port;
+    await new Promise((resolve) => probe.close(resolve));
+
+    const child = spawn(process.execPath, [SERVER_PATH], {
+      env: {
+        ...process.env,
+        DLP_VOICE_HOST: '127.0.0.1',
+        DLP_VOICE_PORT: String(port),
+        DLP_VOICE_DB: path.join(tmpDir, 'voice.db'),
+        DLP_UPLOAD_SECRET: 'test-upload-secret-audit',
+        DLP_OWNER_BOOTSTRAP_TOKEN: 'test-owner-bootstrap-audit',
+        DLP_SFU_URL: 'wss://sfu.audit.local',
+        DLP_LIVEKIT_API_KEY: 'lk_audit_key',
+        DLP_LIVEKIT_API_SECRET: 'lk_audit_secret_12345678901234567890',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('server start timeout')), 5000);
+      child.stdout.on('data', (chunk) => {
+        if (chunk.toString('utf8').includes('Listening on')) { clearTimeout(timer); resolve(); }
+      });
+      child.once('exit', (code) => { clearTimeout(timer); reject(new Error(`server exited early with code ${code}`)); });
+    });
+
+    const ed = loadBrowserEd25519();
+    const nextOfType = async (ws, targetType, max = 30) => {
+      for (let i = 0; i < max; i++) {
+        const m = await ws.nextMessage();
+        if (m.type === targetType) return m;
+      }
+      throw new Error(`Did not receive ${targetType}`);
+    };
+    const connect = async ({ uid, kp, nick, client_type = 'desktop', bootstrap = '', sfu_capable = true }) => {
+      const ws = await openWsClient(port);
+      const ch = await ws.nextMessage();
+      const sig = ed.sign(kp.seed, `DLP-VOICE-AUTH-V1\n${uid}\n${ch.nonce}`);
+      ws.sendJson({
+        type: 'auth:hello',
+        uid,
+        nickname: nick,
+        public_key: ed.bytesToB64(kp.publicKey),
+        signature: ed.bytesToB64(sig),
+        client_type,
+        sfu_capable,
+        ...(bootstrap ? { owner_bootstrap_token: bootstrap } : {}),
+      });
+      const init = await ws.nextMessage();
+      return { ws, init };
+    };
+
+    const owner = await connect({ uid: 'AUD_OWNER_100001', kp: ed.generateKeypair(), nick: 'AuditOwner', bootstrap: 'test-owner-bootstrap-audit' });
+    const u1 = await connect({ uid: 'AUD_USER1_100002', kp: ed.generateKeypair(), nick: 'AuditUser1' });
+    const legacy = await connect({ uid: 'AUD_LEGACY_10003', kp: ed.generateKeypair(), nick: 'AuditLegacy', sfu_capable: false });
+
+    try {
+      // 1. sfu:refresh_token outside SFU returns sfu:token_unavailable
+      u1.ws.sendJson({ type: 'sfu:refresh_token' });
+      const unavail = await nextOfType(u1.ws, 'sfu:token_unavailable');
+      assert.equal(unavail.topology, 'mesh');
+
+      // 2. whisper:start outside voice is rejected
+      u1.ws.sendJson({ type: 'whisper:start', target_type: 'users', target_ids: ['AUD_OWNER_100001'] });
+      const wErr = await nextOfType(u1.ws, 'error');
+      assert.match(wErr.message, /Join a voice channel/i);
+
+      // 3. Create sub-server and voice channel, join with owner & u1
+      owner.ws.sendJson({ type: 'server:create', name: 'Audit Realm', visibility: 'public', owner_uid: 'AUD_OWNER_100001' });
+      const srvCreated = await nextOfType(owner.ws, 'server:created');
+      const srvId = srvCreated.server.id;
+      owner.ws.sendJson({ type: 'server:switch', server_id: srvId });
+      const ownerSw = await nextOfType(owner.ws, 'server:switched');
+      const srvVoiceCh = ownerSw.channels.find((c) => c.kind === 'voice' && !c.is_default);
+      assert.ok(srvVoiceCh);
+
+      u1.ws.sendJson({ type: 'server:join', server_id: srvId });
+      await nextOfType(u1.ws, 'server:switched');
+
+      // Server-mute u1 in sub-server BEFORE joining voice -> enforced upon entering voice!
+      owner.ws.sendJson({ type: 'server:voice_mod', target_uid: 'AUD_USER1_100002', server_muted: true, server_deafened: true });
+      await nextOfType(owner.ws, 'admin:ok');
+
+      owner.ws.sendJson({ type: 'voice:join', channel_id: srvVoiceCh.id, sfu_capable: true });
+      await nextOfType(owner.ws, 'voice:joined');
+
+      u1.ws.sendJson({ type: 'voice:join', channel_id: srvVoiceCh.id, sfu_capable: true });
+      const u1ModEnf = await nextOfType(u1.ws, 'voice:mod_enforced');
+      assert.equal(u1ModEnf.server_muted, true);
+      assert.equal(u1ModEnf.server_deafened, true);
+      const u1Joined = await nextOfType(u1.ws, 'voice:joined');
+      assert.equal(u1Joined.topology.topology, 'sfu');
+      assert.equal(u1Joined.topology.ttl_sec, 600);
+      const u1Jwt = JSON.parse(Buffer.from(u1Joined.topology.sfu_token.split('.')[1], 'base64url').toString('utf8'));
+      assert.equal(u1Jwt.video.canPublish, false);
+      assert.equal(u1Jwt.video.canSubscribe, false);
+
+      // 4. screen:start rejected while muted/deafened
+      u1.ws.sendJson({ type: 'screen:start', width: 640, height: 360, fps: 24 });
+      const ssErr = await nextOfType(u1.ws, 'error');
+      assert.match(ssErr.message, /muted|deafened|timed out/i);
+
+      // 5. sfu_capable:false client rejected from joining active SFU room
+      legacy.ws.sendJson({ type: 'server:join', server_id: srvId });
+      await nextOfType(legacy.ws, 'server:switched');
+      legacy.ws.sendJson({ type: 'voice:join', channel_id: srvVoiceCh.id, sfu_capable: false });
+      const legErr = await nextOfType(legacy.ws, 'error');
+      assert.match(legErr.message, /update or refresh/i);
+
+      // 6. has_mic boolean in voice:state exposed in presence:update
+      owner.ws.sendJson({ type: 'voice:state', has_mic: false });
+      let sawHasMicFalse = false;
+      for (let i = 0; i < 15; i++) {
+        const p = await nextOfType(owner.ws, 'presence:update');
+        const me = p.online.find((x) => x.uid === 'AUD_OWNER_100001');
+        if (me && me.has_mic === false) { sawHasMicFalse = true; break; }
+      }
+      assert.equal(sawHasMicFalse, true);
+
+      // 7. sfu:refresh_token inside SFU returns ttl_sec: 600 and canSubscribe: false for deafened user
+      u1.ws.sendJson({ type: 'sfu:refresh_token' });
+      const refreshed = await nextOfType(u1.ws, 'sfu:token');
+      assert.equal(refreshed.ttl_sec, 600);
+      const rJwt = JSON.parse(Buffer.from(refreshed.sfu_token.split('.')[1], 'base64url').toString('utf8'));
+      assert.equal(rJwt.video.canSubscribe, false);
+
+      // 8. admin:channel_delete evicts occupants with reason: 'channel_deleted' and resets per-server mod on leave
+      owner.ws.sendJson({ type: 'admin:channel_delete', id: srvVoiceCh.id });
+      const u1Reset = await nextOfType(u1.ws, 'voice:mod_enforced');
+      assert.equal(u1Reset.server_muted, false);
+      assert.equal(u1Reset.server_deafened, false);
+      const u1Left = await nextOfType(u1.ws, 'voice:left');
+      assert.equal(u1Left.reason, 'channel_deleted');
+
+      // 9. whisper:start rate limit (10 per 10s)
+      const mainCh = owner.init.channels.find((c) => c.kind === 'voice' && !c.is_temp_generator && !c.has_password && !c.is_locked && !(c.needed_join_power > 0));
+      owner.ws.sendJson({ type: 'voice:join', channel_id: mainCh.id, sfu_capable: true });
+      await nextOfType(owner.ws, 'voice:joined');
+      let gotWhisperRl = false;
+      for (let i = 0; i < 12; i++) {
+        owner.ws.sendJson({ type: 'whisper:start', target_type: 'users', target_ids: ['AUD_USER1_100002'] });
+      }
+      for (let i = 0; i < 20; i++) {
+        const m = await owner.ws.nextMessage();
+        if (m.type === 'error' && /Slow down starting whispers/i.test(m.message || '')) {
+          gotWhisperRl = true;
+          break;
+        }
+      }
+      assert.equal(gotWhisperRl, true);
+    } finally {
+      owner.ws.close();
+      u1.ws.close();
+      legacy.ws.close();
+      child.kill('SIGTERM');
+      await new Promise((resolve) => { child.once('exit', resolve); setTimeout(resolve, 2000); });
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

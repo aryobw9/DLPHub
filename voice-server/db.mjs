@@ -1583,14 +1583,115 @@ export function createVoiceDb(dbPath) {
     return getBotConfig();
   }
 
+  // -------- Hot-path Read Caches (invalidated on every write) --------
+  let _channelsById = null; // Map<id, channelObj>
+  let _channelsByServer = null; // Map<serverId, channelObj[]>
+  let _channelPermsByCh = null; // Map<chId, Array<{role_id, perm_key, mode}>>
+  let _channelPermsIndex = null; // Map<chId, Map<permKey, Map<roleId, mode>>>
+  const _userRolesCache = new Map(); // uid -> string[]
+  const _userPowerCache = new Map(); // uid -> profileObj
+
+  function invalidateChannelCache() {
+    _channelsById = null;
+    _channelsByServer = null;
+  }
+
+  function invalidateChannelPermsCache() {
+    _channelPermsByCh = null;
+    _channelPermsIndex = null;
+    _channelsById = null;
+    _channelsByServer = null;
+  }
+
+  function invalidateUserRolesCache(uid = null) {
+    if (uid !== null && uid !== undefined && String(uid)) {
+      const k = String(uid);
+      _userRolesCache.delete(k);
+      _userPowerCache.delete(k);
+    } else {
+      _userRolesCache.clear();
+      _userPowerCache.clear();
+    }
+  }
+
+  function ensureChannelPermsLoaded() {
+    if (_channelPermsByCh && _channelPermsIndex) return;
+    const byCh = new Map();
+    const index = new Map();
+    const rows = db.prepare(
+      'SELECT channel_id, role_id, perm_key, mode FROM channel_permissions ORDER BY role_id ASC, perm_key ASC'
+    ).all();
+    for (const r of rows) {
+      let arr = byCh.get(r.channel_id);
+      if (!arr) { arr = []; byCh.set(r.channel_id, arr); }
+      arr.push({ role_id: r.role_id, perm_key: r.perm_key, mode: r.mode });
+
+      let permMap = index.get(r.channel_id);
+      if (!permMap) { permMap = new Map(); index.set(r.channel_id, permMap); }
+      let roleMap = permMap.get(r.perm_key);
+      if (!roleMap) { roleMap = new Map(); permMap.set(r.perm_key, roleMap); }
+      roleMap.set(r.role_id, r.mode);
+    }
+    _channelPermsByCh = byCh;
+    _channelPermsIndex = index;
+  }
+
+  function ensureChannelsLoaded() {
+    if (_channelsById && _channelsByServer) return;
+    ensureChannelPermsLoaded();
+    const widgetStates = getAllWidgetStates();
+    const byId = new Map();
+    const byServer = new Map();
+    const rows = db.prepare('SELECT * FROM channels ORDER BY sort_order ASC, id ASC').all();
+    for (const c of rows) {
+      const sid = c.server_id || 'main';
+      const obj = {
+        id: c.id,
+        server_id: sid,
+        parent_id: c.parent_id,
+        name: c.name,
+        kind: c.kind,
+        divider_style: c.divider_style,
+        topic: c.topic,
+        codec: c.codec,
+        bitrate: c.bitrate,
+        max_users: c.max_users,
+        has_password: Boolean(c.password_hash),
+        is_locked: Boolean(c.is_locked),
+        is_default: Boolean(c.is_default),
+        sort_order: c.sort_order,
+        is_temp_generator: Boolean(c.is_temp_generator),
+        temp_template: c.temp_template || "{user}'s Room",
+        temp_max_users: Number(c.temp_max_users || 0),
+        is_temp: Boolean(c.is_temp),
+        temp_owner_uid: c.temp_owner_uid || '',
+        banner_card: parseBannerCard(c.banner_card_json),
+        slowmode_sec: clampInt(c.slowmode_sec, 0, 3600, 0),
+        needed_join_power: clampInt(c.needed_join_power, 0, 100, 0),
+        auto_expand: Boolean(c.auto_expand),
+        auto_expand_min: clampInt(c.auto_expand_min, 1, 25, 1),
+        auto_expand_template: String(c.auto_expand_template || ''),
+        widget_state: widgetStates[c.id] || { polls: {}, signups: {} },
+        permission_overrides: _channelPermsByCh.get(c.id) || [],
+      };
+      byId.set(c.id, obj);
+      let list = byServer.get(sid);
+      if (!list) { list = []; byServer.set(sid, list); }
+      list.push(obj);
+    }
+    _channelsById = byId;
+    _channelsByServer = byServer;
+  }
+
+  function getChannelById(chId) {
+    if (!chId) return null;
+    ensureChannelsLoaded();
+    return _channelsById.get(String(chId)) || null;
+  }
+
   function listChannelPermissions(channelId) {
-    return db.prepare(
-      'SELECT role_id, perm_key, mode FROM channel_permissions WHERE channel_id = ? ORDER BY role_id ASC, perm_key ASC'
-    ).all(String(channelId)).map((r) => ({
-      role_id: r.role_id,
-      perm_key: r.perm_key,
-      mode: r.mode,
-    }));
+    ensureChannelPermsLoaded();
+    return (_channelPermsByCh.get(String(channelId)) || []).map((r) => ({ ...r }));
   }
 
   function setChannelPermissions(channelId, overrides) {
@@ -1620,23 +1721,24 @@ export function createVoiceDb(dbPath) {
       try { db.exec('ROLLBACK'); } catch {}
       throw e;
     }
+    invalidateChannelPermsCache();
     return listChannelPermissions(chId);
   }
 
   function evaluateChannelPerm(uid, channelId, permKey) {
     if (!VALID_PERM_KEYS.has(permKey)) return 'inherit';
-    const perms = getUserPermissions(uid);
+    const perms = getUserPowerProfile(uid);
     if (perms.owner) return 'allow';
     const roleIds = getUserRoles(uid);
     if (!roleIds.length) return 'inherit';
-    const placeholders = roleIds.map(() => '?').join(',');
-    const rows = db.prepare(
-      `SELECT mode FROM channel_permissions WHERE channel_id = ? AND perm_key = ? AND role_id IN (${placeholders})`
-    ).all(String(channelId), String(permKey), ...roleIds);
+    ensureChannelPermsLoaded();
+    const roleMap = _channelPermsIndex.get(String(channelId))?.get(String(permKey));
+    if (!roleMap) return 'inherit';
     let hasAllow = false;
-    for (const r of rows) {
-      if (r.mode === 'deny') return 'deny';
-      if (r.mode === 'allow') hasAllow = true;
+    for (const rid of roleIds) {
+      const mode = roleMap.get(rid);
+      if (mode === 'deny') return 'deny';
+      if (mode === 'allow') hasAllow = true;
     }
     return hasAllow ? 'allow' : 'inherit';
   }
@@ -1989,6 +2091,8 @@ export function createVoiceDb(dbPath) {
         db.prepare('INSERT OR IGNORE INTO user_roles (uid, role_id) VALUES (?, ?)').run(finalOwnerUid, ownerRoleId);
       }
       db.exec('COMMIT');
+      invalidateChannelCache();
+      invalidateUserRolesCache();
     } catch (e) {
       try { db.exec('ROLLBACK'); } catch {}
       throw e;
@@ -2029,6 +2133,7 @@ export function createVoiceDb(dbPath) {
         db.prepare('INSERT OR IGNORE INTO server_members (server_id, uid, joined_at) VALUES (?, ?, ?)').run(sid, nextOwner, Date.now());
         if (sid !== 'main') {
           db.prepare('INSERT OR IGNORE INTO user_roles (uid, role_id) VALUES (?, ?)').run(nextOwner, `${sid}_owner`);
+          invalidateUserRolesCache(nextOwner);
         }
       }
       db.exec('COMMIT');
@@ -2092,6 +2197,8 @@ export function createVoiceDb(dbPath) {
       db.prepare('DELETE FROM server_members WHERE server_id = ?').run(sid);
       db.prepare('DELETE FROM servers WHERE id = ?').run(sid);
       db.exec('COMMIT');
+      invalidateChannelPermsCache();
+      invalidateUserRolesCache();
       return { ok: true };
     } catch (e) {
       try { db.exec('ROLLBACK'); } catch {}
@@ -2120,6 +2227,7 @@ export function createVoiceDb(dbPath) {
       db.prepare('DELETE FROM server_members WHERE server_id = ? AND uid = ?').run(sid, cleanUid);
       db.prepare("DELETE FROM user_roles WHERE uid = ? AND role_id IN (SELECT id FROM roles WHERE scope = 'server' AND server_id = ?)").run(cleanUid, sid);
       db.exec('COMMIT');
+      invalidateUserRolesCache(cleanUid);
       return { ok: true };
     } catch (e) {
       try { db.exec('ROLLBACK'); } catch {}
@@ -2189,6 +2297,24 @@ export function createVoiceDb(dbPath) {
     );
   }
 
+  function getServerMember(serverId, uid) {
+    const sid = String(serverId || 'main').trim() || 'main';
+    const cleanUid = String(uid || '').trim();
+    if (!cleanUid) return null;
+    const row = db.prepare(
+      'SELECT server_id, uid, joined_at, server_muted, server_deafened, timeout_until FROM server_members WHERE server_id = ? AND uid = ?'
+    ).get(sid, cleanUid);
+    if (!row) return null;
+    return {
+      server_id: row.server_id,
+      uid: row.uid,
+      joined_at: Number(row.joined_at || 0),
+      server_muted: Boolean(row.server_muted),
+      server_deafened: Boolean(row.server_deafened),
+      timeout_until: Number(row.timeout_until || 0),
+    };
+  }
+
   function setServerMemberVoiceMod(serverId, uid, { server_muted, server_deafened, timeout_until } = {}) {
     const sid = String(serverId || 'main').trim() || 'main';
     const cleanUid = String(uid || '').trim();
@@ -2243,6 +2369,7 @@ export function createVoiceDb(dbPath) {
         db.prepare('UPDATE users SET is_vip = ?, vip_plus_until = 0 WHERE uid = ?').run(vipActive ? 1 : 0, cleanUid);
       }
     }
+    invalidateUserRolesCache(cleanUid);
     return { ok: true, user: getUser(cleanUid) };
   }
 
@@ -2340,6 +2467,7 @@ export function createVoiceDb(dbPath) {
     const exists = db.prepare('SELECT id FROM channels WHERE id = ?').get(chId);
     if (exists) {
       db.prepare('UPDATE channels SET banner_card_json = ? WHERE id = ?').run(json, chId);
+      invalidateChannelCache();
     } else {
       db.prepare('INSERT INTO server_config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(
         `banner_card:${chId}`,
@@ -2367,6 +2495,7 @@ export function createVoiceDb(dbPath) {
         ON CONFLICT(channel_id, poll_id, uid) DO UPDATE SET option_idx = excluded.option_idx, voted_at = excluded.voted_at
       `).run(chId, pId, uId, idx, Date.now());
     }
+    invalidateChannelCache();
     return getChannelWidgetState(chId);
   }
 
@@ -2385,46 +2514,14 @@ export function createVoiceDb(dbPath) {
         'INSERT INTO channel_banner_signups (channel_id, widget_id, uid, role_tag, joined_at) VALUES (?, ?, ?, ?, ?)'
       ).run(chId, wId, uId, String(roleTag || '').trim().slice(0, 32), Date.now());
     }
+    invalidateChannelCache();
     return getChannelWidgetState(chId);
   }
 
   function listChannels(serverId = 'main') {
     const sid = String(serverId || 'main').trim() || 'main';
-    const permsByCh = {};
-    for (const r of db.prepare('SELECT channel_id, role_id, perm_key, mode FROM channel_permissions ORDER BY role_id ASC, perm_key ASC').all()) {
-      if (!permsByCh[r.channel_id]) permsByCh[r.channel_id] = [];
-      permsByCh[r.channel_id].push({ role_id: r.role_id, perm_key: r.perm_key, mode: r.mode });
-    }
-    const widgetStates = getAllWidgetStates();
-    return db.prepare('SELECT * FROM channels WHERE server_id = ? ORDER BY sort_order ASC, id ASC').all(sid).map((c) => ({
-      id: c.id,
-      server_id: c.server_id || 'main',
-      parent_id: c.parent_id,
-      name: c.name,
-      kind: c.kind,
-      divider_style: c.divider_style,
-      topic: c.topic,
-      codec: c.codec,
-      bitrate: c.bitrate,
-      max_users: c.max_users,
-      has_password: Boolean(c.password_hash),
-      is_locked: Boolean(c.is_locked),
-      is_default: Boolean(c.is_default),
-      sort_order: c.sort_order,
-      is_temp_generator: Boolean(c.is_temp_generator),
-      temp_template: c.temp_template || "{user}'s Room",
-      temp_max_users: Number(c.temp_max_users || 0),
-      is_temp: Boolean(c.is_temp),
-      temp_owner_uid: c.temp_owner_uid || '',
-      banner_card: parseBannerCard(c.banner_card_json),
-      slowmode_sec: clampInt(c.slowmode_sec, 0, 3600, 0),
-      needed_join_power: clampInt(c.needed_join_power, 0, 100, 0),
-      auto_expand: Boolean(c.auto_expand),
-      auto_expand_min: clampInt(c.auto_expand_min, 1, 25, 1),
-      auto_expand_template: String(c.auto_expand_template || ''),
-      widget_state: widgetStates[c.id] || { polls: {}, signups: {} },
-      permission_overrides: permsByCh[c.id] || [],
-    }));
+    ensureChannelsLoaded();
+    return (_channelsByServer.get(sid) || []).slice();
   }
 
   function getChannelPasswordHash(id) {
@@ -2433,15 +2530,23 @@ export function createVoiceDb(dbPath) {
   }
 
   function getUserRoles(uid) {
-    return db.prepare('SELECT role_id FROM user_roles WHERE uid = ?').all(uid).map((r) => r.role_id);
+    const k = String(uid || '');
+    if (!k) return [];
+    let cached = _userRolesCache.get(k);
+    if (cached) return cached;
+    cached = db.prepare('SELECT role_id FROM user_roles WHERE uid = ?').all(k).map((r) => r.role_id);
+    _userRolesCache.set(k, cached);
+    return cached;
   }
 
   function getUserPowerProfile(uid) {
+    const k = String(uid || '');
+    if (k && _userPowerCache.has(k)) return _userPowerCache.get(k);
     const rows = db.prepare(`
       SELECT r.id, r.category, r.permissions_json
       FROM user_roles ur JOIN roles r ON r.id = ur.role_id
       WHERE ur.uid = ? AND r.category = 'power'
-    `).all(uid);
+    `).all(k);
     const merged = {};
     for (const k of ROLE_BOOL_PERM_KEYS) merged[k] = false;
     for (const k of LEGACY_BOOL_PERM_KEYS) merged[k] = false;
@@ -2495,6 +2600,7 @@ export function createVoiceDb(dbPath) {
       for (const k of ROLE_POWER_KEYS) merged[k] = 100;
     }
 
+    if (k) _userPowerCache.set(k, merged);
     return merged;
   }
 
@@ -2699,6 +2805,7 @@ export function createVoiceDb(dbPath) {
     } else {
       db.prepare("DELETE FROM user_roles WHERE uid = ? AND role_id = '323'").run(cleanUid);
     }
+    invalidateUserRolesCache(cleanUid);
     return getUser(cleanUid, { includePrivate: true });
   }
 
@@ -2783,6 +2890,7 @@ export function createVoiceDb(dbPath) {
           logAudit(uid, safeNick, 'BOOTSTRAP_OWNER', uid, isOwnerBootstrap ? 'Assigned Owner via bootstrap token' : 'Assigned Owner via DLP_OWNER_UID');
         }
         db.exec('COMMIT');
+        invalidateUserRolesCache(uid);
       } catch (e) {
         try { db.exec('ROLLBACK'); } catch {}
         throw e;
@@ -2965,6 +3073,7 @@ export function createVoiceDb(dbPath) {
         const delRank = db.prepare(`DELETE FROM user_roles WHERE uid = ? AND role_id IN (${RANK_IDS.map(() => '?').join(',')})`);
         delRank.run(uid, ...RANK_IDS);
         db.prepare('INSERT OR IGNORE INTO user_roles (uid, role_id) VALUES (?, ?)').run(uid, steam_rank_sgid);
+        invalidateUserRolesCache(uid);
       }
       db.exec('COMMIT');
     } catch (e) {
@@ -3004,6 +3113,7 @@ export function createVoiceDb(dbPath) {
       db.prepare('DELETE FROM friend_notes WHERE owner_uid = ? OR target_uid = ?').run(cleanUid, cleanUid);
       db.prepare('DELETE FROM users WHERE uid = ?').run(cleanUid);
       db.exec('COMMIT');
+      invalidateUserRolesCache(cleanUid);
       return { ok: true };
     } catch (e) {
       try { db.exec('ROLLBACK'); } catch {}
@@ -3037,6 +3147,7 @@ export function createVoiceDb(dbPath) {
         try { db.exec('ROLLBACK'); } catch {}
         throw e;
       }
+      invalidateUserRolesCache(uid);
       return { ok: true, user: getUser(uid) };
     }
 
@@ -3074,6 +3185,7 @@ export function createVoiceDb(dbPath) {
       try { db.exec('ROLLBACK'); } catch {}
       throw e;
     }
+    invalidateUserRolesCache(uid);
     return { ok: true, user: getUser(uid) };
   }
 
@@ -3084,6 +3196,7 @@ export function createVoiceDb(dbPath) {
     } else {
       db.prepare("DELETE FROM user_roles WHERE uid = ? AND role_id = '320'").run(uid);
     }
+    invalidateUserRolesCache(uid);
     return getUser(uid);
   }
 
@@ -3590,6 +3703,8 @@ export function createVoiceDb(dbPath) {
         }
       }
       db.exec('COMMIT');
+      invalidateChannelPermsCache();
+      invalidateUserRolesCache();
       return { ok: true };
     } catch (e) {
       try { db.exec('ROLLBACK'); } catch {}
@@ -3642,7 +3757,8 @@ export function createVoiceDb(dbPath) {
       String(payload.auto_expand_template || '').trim().slice(0, 64),
       sid
     );
-    return listChannels(sid).find((c) => c.id === id);
+    invalidateChannelCache();
+    return getChannelById(id);
   }
 
   function updateChannel(id, patch) {
@@ -3682,7 +3798,8 @@ export function createVoiceDb(dbPath) {
       patch.auto_expand_template !== undefined ? String(patch.auto_expand_template || '').trim().slice(0, 64) : String(cur.auto_expand_template || ''),
       id
     );
-    return listChannels(cur.server_id || 'main').find((c) => c.id === id);
+    invalidateChannelCache();
+    return getChannelById(id);
   }
 
   function createAutoExpandChannel(srcId, { name, divider_style } = {}) {
@@ -3727,7 +3844,8 @@ export function createVoiceDb(dbPath) {
       try { db.exec('ROLLBACK'); } catch {}
       throw e;
     }
-    return listChannels(sid).find((c) => c.id === newId);
+    invalidateChannelPermsCache();
+    return getChannelById(newId);
   }
 
   function cloneChannel(id) {
@@ -3769,7 +3887,8 @@ export function createVoiceDb(dbPath) {
       try { db.exec('ROLLBACK'); } catch {}
       throw e;
     }
-    return listChannels().find((c) => c.id === newId);
+    invalidateChannelPermsCache();
+    return getChannelById(newId);
   }
 
   function createTempChannel(generatorCh, ownerUser) {
@@ -3803,7 +3922,8 @@ export function createVoiceDb(dbPath) {
       try { db.exec('ROLLBACK'); } catch {}
       throw e;
     }
-    return listChannels().find((c) => c.id === id);
+    invalidateChannelCache();
+    return getChannelById(id);
   }
 
   function deleteTempChannel(id) {
@@ -3811,6 +3931,7 @@ export function createVoiceDb(dbPath) {
     const res = db.prepare('DELETE FROM channels WHERE id = ? AND is_temp = 1').run(chId);
     if (res.changes > 0) {
       db.prepare('DELETE FROM channel_permissions WHERE channel_id = ?').run(chId);
+      invalidateChannelPermsCache();
       return true;
     }
     return false;
@@ -3822,6 +3943,7 @@ export function createVoiceDb(dbPath) {
     if (cur.is_default) return { ok: false, error: 'Cannot delete the default entrance channel.' };
     db.prepare('DELETE FROM channel_permissions WHERE channel_id=?').run(id);
     db.prepare('DELETE FROM channels WHERE id=?').run(id);
+    invalidateChannelPermsCache();
     return { ok: true };
   }
 
@@ -3840,6 +3962,7 @@ export function createVoiceDb(dbPath) {
       try { db.exec('ROLLBACK'); } catch {}
       throw e;
     }
+    invalidateChannelCache();
   }
 
   function sanitizeMainRolePerms(raw) {
@@ -3865,6 +3988,7 @@ export function createVoiceDb(dbPath) {
     db.prepare(
       'INSERT INTO roles (id, name, category, icon_key, icon_url, color, permissions_json, sort_order, scope, server_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
     ).run(id, String(payload.name || 'New Role').slice(0, 40), category, String(payload.icon_key || '18'), iconUrl, String(payload.color || '#8b94a3'), JSON.stringify(perms), maxSort + 1, scope, serverId);
+    invalidateUserRolesCache();
     return listRoles(null, { includeHiddenGlobal: true }).find((r) => r.id === id);
   }
 
@@ -3894,6 +4018,7 @@ export function createVoiceDb(dbPath) {
       permsJson,
       id
     );
+    invalidateUserRolesCache();
     return listRoles(null, { includeHiddenGlobal: true }).find((r) => r.id === id);
   }
 
@@ -3903,6 +4028,8 @@ export function createVoiceDb(dbPath) {
     }
     db.prepare('DELETE FROM channel_permissions WHERE role_id=?').run(String(id));
     db.prepare('DELETE FROM roles WHERE id=?').run(String(id));
+    invalidateChannelPermsCache();
+    invalidateUserRolesCache();
     return { ok: true };
   }
 
@@ -4521,7 +4648,7 @@ export function createVoiceDb(dbPath) {
   const FEEDBACK_ALLOWED_TAGS = new Set([
     'great_audio', 'lag', 'robot_voice', 'disconnect', 'echo', 'quiet_mic', 'screen_lag',
   ]);
-  const VOICE_DISCONNECT_REASONS = new Set(['leave', 'kicked', 'network_drop', 'server_switch']);
+  const VOICE_DISCONNECT_REASONS = new Set(['leave', 'kicked', 'network_drop', 'server_switch', 'server_restart']);
 
   function computeVoiceQualityScore({ avg_rtt_ms = 0, avg_loss_pct = 0, avg_jitter_ms = 0, disconnect_reason = 'leave' }) {
     let score = 100;
@@ -4760,7 +4887,9 @@ export function createVoiceDb(dbPath) {
     listServerBans,
     unbanServerBan,
     isServerBanned,
+    getServerMember,
     setServerMemberVoiceMod,
+    getChannelById,
     listChannels,
     getChannelPasswordHash,
     getUser,
