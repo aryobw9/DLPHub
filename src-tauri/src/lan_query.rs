@@ -41,14 +41,31 @@ async fn recv_from_target(
 }
 
 pub async fn query_a2s_info(ip: &str, port: u16) -> Result<A2SServerInfo, String> {
-    let target_addr: SocketAddr = match format!("{ip}:{port}").parse() {
-        Ok(addr) => addr,
-        Err(_) => tokio::net::lookup_host((ip, port))
-            .await
-            .map_err(|e| format!("Failed to resolve server address {ip}:{port}: {e}"))?
-            .next()
-            .ok_or_else(|| format!("No addresses found for {ip}:{port}"))?,
+    if !(27000..=29000).contains(&port) {
+        return Err("Query port must be within 27000..=29000".to_string());
+    }
+    let clean_ip = ip.trim();
+    let parsed_ip: std::net::IpAddr = if clean_ip.eq_ignore_ascii_case("localhost") {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    } else {
+        clean_ip
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| "Only direct IP addresses or localhost are allowed for LAN server queries".to_string())?
     };
+    let allowed_ip = match parsed_ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || (o[0] == 10 && o[1] == 10)
+                || o == [92, 42, 207, 96]
+        }
+        std::net::IpAddr::V6(v6) => v6.is_loopback(),
+    };
+    if !allowed_ip {
+        return Err("Target IP is not an allowed LAN or DLPHub server address".to_string());
+    }
+    let target_addr = SocketAddr::new(parsed_ip, port);
 
     let bind_addr = if target_addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
     let socket = UdpSocket::bind(bind_addr)

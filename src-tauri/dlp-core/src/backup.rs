@@ -249,9 +249,16 @@ pub fn restore(citadel: &Path, data_dir: &Path, name: &str) -> Result<RestoreRep
         (Some(std::path::Component::Normal(_)), None) => {}
         _ => return Err("invalid backup name".into()),
     }
-    let bdir = backups_root(data_dir).join(trimmed);
-    if !bdir.is_dir() {
+    let root = backups_root(data_dir);
+    let bdir = root.join(trimmed);
+    let meta = std::fs::symlink_metadata(&bdir).map_err(|_| format!("backup not found: {name}"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(format!("backup not found: {name}"));
+    }
+    let canon_root = std::fs::canonicalize(&root).map_err(|e| e.to_string())?;
+    let canon_bdir = std::fs::canonicalize(&bdir).map_err(|e| e.to_string())?;
+    if !canon_bdir.starts_with(&canon_root) {
+        return Err("invalid backup path".into());
     }
     let mut rep = RestoreReport { restored_gi: false, restored_video: false, removed_addons: vec![], restored_addons: 0 };
 

@@ -28,7 +28,7 @@
     '97': 'Priest', '98': 'Nun', '101': 'Shay Toon',
     '85': 'Captain', '86': 'Hidden King', '87': 'Arch Mother',
     '18': 'DeadLock', '70': 'SteamVerified', '71': 'LIVE',
-    '320': 'VIP', '324': 'VIP+', '321': 'Tournament Winner', '322': 'MVP', '323': 'DLP Linked',
+    '320': 'VIP', '324': 'VIP+', '321': 'Tournament Winner', '322': 'MVP', '323': 'DLP Linked', '325': 'Plus', '326': 'Share Screen',
   };
 
   const ROLE_EMOJIS = {
@@ -56,8 +56,8 @@
     '85': '⭐', '86': '♚', '87': '♛',
     // Community (3)
     '18': '🎯', '70': '☑️', '71': '🔴',
-    // Status & Events (3)
-    '320': '💎', '324': '👑', '321': '🏆', '322': '🥇', '323': '🔗',
+    // Status & Events (7)
+    '320': '💎', '324': '👑', '321': '🏆', '322': '🥇', '323': '🔗', '325': '⚡', '326': '🖥️',
   };
 
   const TS3_BOTS = [

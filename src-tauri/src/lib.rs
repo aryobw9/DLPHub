@@ -550,6 +550,11 @@ pub fn run() {
             if let Some(main_cfg) = app.config().app.windows.first().cloned() {
                 let app_for_new = app.handle().clone();
                 tauri::WebviewWindowBuilder::from_config(app.handle(), &main_cfg)?
+                    .on_navigation(|url| {
+                        matches!(url.scheme(), "tauri" | "asset" | "about")
+                            || (url.scheme() == "http" && matches!(url.host_str(), Some("tauri.localhost" | "localhost" | "127.0.0.1")))
+                            || (url.scheme() == "https" && url.host_str() == Some("tauri.localhost"))
+                    })
                     .on_new_window(move |url, features| {
                         // Only allow blank popout windows (screen share); route verified https to external browser.
                         if url.as_str() == "about:blank" {

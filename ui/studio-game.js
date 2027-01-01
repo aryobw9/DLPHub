@@ -1502,7 +1502,8 @@
       vipHostConnMode: connSel || null,
       vipHasPw: $('vip-has-pw'),
       vipPw: $('vip-pw-in'),
-      vipHidden: vipHost?.querySelector('.col-span-full input[type="checkbox"]') || null,
+      vipHidden: $('vip-hidden-chk') || vipHost?.querySelector('.col-span-full input[type="checkbox"]') || null,
+      vipFriendsOnly: $('vip-friends-only') || null,
 
       vipJoinName: vipJoin?.querySelector('input[maxlength="16"]') || null,
       vipJoinCode: vipJoin?.querySelector('input.mono-sm') || null,
@@ -1580,6 +1581,7 @@
     try {
       const res = await invoke('check_vip_status_cmd', { apiUrl: null, accountToken: null });
       lanState.isVip = !!res.is_vip;
+      lanState.hasPlus = res.has_plus !== undefined ? !!res.has_plus : !!res.is_vip;
       lanState.vipDays = res.days_remaining;
       if (badge) {
         if (res.error && !res.sign_in_required) {
@@ -1612,6 +1614,7 @@
       }
     } catch (err) {
       lanState.isVip = false;
+      lanState.hasPlus = false;
       if (badge) {
         badge.className = 'badge-red';
         badge.textContent = String(err).includes('SIGN_IN_REQUIRED') ? 'SIGN IN REQUIRED' : 'VIP UNAVAILABLE';
@@ -1647,6 +1650,7 @@
             <div class="row-gap-sm">
               <strong class="strong-sm truncate">${esc(title)}</strong>
               ${r.has_password ? '<span class="badge-amber">LOCKED</span>' : ''}
+              ${r.friends_only ? '<span class="badge-amber">FRIENDS</span>' : ''}
               <span class="badge-blue">${esc(mod)}</span>
             </div>
             <div class="muted-xs tabular">Code: ${esc(r.room_code)} · Host: ${esc(r.host_nickname || '—')} · ${esc(peers)}</div>
@@ -1703,9 +1707,13 @@
     $('sess-client-view')?.classList.toggle('hidden', !!sess.isHost);
     if (!sess.isHost) refreshDeadworksEnv();
 
-    // Sync active mode card
+    // Sync active mode card (locked once lobby is created)
     document.querySelectorAll('#sess-mode-cards .mode-card[data-smode]').forEach((card) => {
-      card.classList.toggle('active', card.dataset.smode === (sess.modMode || 'vanilla'));
+      const active = card.dataset.smode === (sess.modMode || 'vanilla');
+      card.classList.toggle('active', active);
+      card.disabled = true;
+      card.style.pointerEvents = 'none';
+      card.style.opacity = active ? '1' : '0.45';
     });
     updateServerControlUi(!!sess.serverRunning);
     startSessionPolling();
@@ -1856,52 +1864,73 @@
     lanState.pollTimer = setInterval(tick, 4000);
   }
 
-  async function leaveLanSession() {
-    const s = lanState.activeSession;
-    stopSessionPolling();
-    if (s) {
-      if (s.kind === 'vip' && s.roomCode) {
-        try {
-          const token = await getAccountToken();
-          await invoke('leave_vip_room_cmd', { apiUrl: null, roomCode: s.roomCode, accountToken: token });
-        } catch (err) {
-          toast(`Leave notice: ${cleanErr(err)}`, 'warning');
-        }
-      }
-      if (s.isHost && s.serverRunning) {
-        try {
-          await invoke('stop_lan_server');
-        } catch (_) {}
+  function setBtnBusy(btn, busy, busyLabel) {
+    if (!btn) return;
+    if (busy) {
+      if (btn.dataset.origLabel === undefined) btn.dataset.origLabel = btn.textContent || '';
+      btn.disabled = true;
+      btn.textContent = busyLabel || 'Working…';
+    } else {
+      btn.disabled = false;
+      if (btn.dataset.origLabel !== undefined) {
+        btn.textContent = btn.dataset.origLabel;
+        delete btn.dataset.origLabel;
       }
     }
-    lanState.activeSession = null;
-    $('lan-active-session')?.classList.add('hidden');
-    $('lan-browser-view')?.classList.remove('hidden');
+  }
 
+  async function leaveLanSession() {
+    const leaveBtn = $('btn-sess-leave');
+    setBtnBusy(leaveBtn, true, 'Disconnecting…');
+    const s = lanState.activeSession;
+    stopSessionPolling();
     try {
-      const status = await invoke('restore_vanilla_client_cmd', { forceClose: false });
-      if (status === 'reverted') {
-        toast('Left lobby and restored vanilla Deadlock files.', 'success');
-      } else if (status === 'game_running') {
-        toast('Left lobby.', 'success');
-        showConfirm(
-          'Game Modified',
-          'Your game has been modified. If you want to play ONLINE-Deadlock, the app needs to close your game and delete extra mods.',
-          async () => {
-            try {
-              await invoke('restore_vanilla_client_cmd', { forceClose: true });
-              toast('Closed Deadlock and reverted changes.', 'success');
-            } catch (err) {
-              toast(cleanErr(err), 'error');
-            }
-          },
-          { cancelLabel: 'Ignore', confirmLabel: 'Close And revert changes', danger: true }
-        );
-      } else {
+      if (s) {
+        if (s.kind === 'vip' && s.roomCode) {
+          try {
+            const token = await getAccountToken();
+            await invoke('leave_vip_room_cmd', { apiUrl: null, roomCode: s.roomCode, accountToken: token });
+          } catch (err) {
+            toast(`Leave notice: ${cleanErr(err)}`, 'warning');
+          }
+        }
+        if (s.isHost && s.serverRunning) {
+          try {
+            await invoke('stop_lan_server');
+          } catch (_) {}
+        }
+      }
+      lanState.activeSession = null;
+      $('lan-active-session')?.classList.add('hidden');
+      $('lan-browser-view')?.classList.remove('hidden');
+
+      try {
+        const status = await invoke('restore_vanilla_client_cmd', { forceClose: false });
+        if (status === 'reverted') {
+          toast('Left lobby and restored vanilla Deadlock files.', 'success');
+        } else if (status === 'game_running') {
+          toast('Left lobby.', 'success');
+          showConfirm(
+            'Game Modified',
+            'Your game has been modified. If you want to play ONLINE-Deadlock, the app needs to close your game and delete extra mods.',
+            async () => {
+              try {
+                await invoke('restore_vanilla_client_cmd', { forceClose: true });
+                toast('Closed Deadlock and reverted changes.', 'success');
+              } catch (err) {
+                toast(cleanErr(err), 'error');
+              }
+            },
+            { cancelLabel: 'Ignore', confirmLabel: 'Close And revert changes', danger: true }
+          );
+        } else {
+          toast('Left lobby.', 'success');
+        }
+      } catch (_) {
         toast('Left lobby.', 'success');
       }
-    } catch (_) {
-      toast('Left lobby.', 'success');
+    } finally {
+      setBtnBusy(leaveBtn, false);
     }
   }
 
@@ -1916,9 +1945,15 @@
     const roomName = f.vipHostRoomName?.value?.trim() || null;
     const maxPlayers = parseInt(f.vipHostMaxPlayers?.value || '12', 10);
     const isHidden = !!f.vipHidden?.checked;
+    const friendsOnly = !!f.vipFriendsOnly?.checked;
     const password = (f.vipHasPw?.checked && f.vipPw?.value?.trim()) ? f.vipPw.value.trim() : null;
 
-    if (btn) btn.disabled = true;
+    if (!lanState.hasPlus) {
+      toast('The Plus role is required to create a VIP Mesh lobby.', 'warning');
+      return;
+    }
+
+    setBtnBusy(btn, true, 'Creating Lobby…');
     try {
       if (connMode === 'wintun') {
         const elevated = await invoke('check_admin_status').catch(() => true);
@@ -1941,6 +1976,7 @@
         enableSdr: false,
         roomName,
         isHidden,
+        friendsOnly,
         password,
         maxPlayers,
         accountToken: null,
@@ -1972,7 +2008,7 @@
         toast(msg, 'error');
       }
     } finally {
-      if (btn) btn.disabled = false;
+      setBtnBusy(btn, false);
     }
   }
 
@@ -1985,6 +2021,10 @@
       toast('Enter a 6-digit VIP lobby code.', 'warning');
       return;
     }
+    if (!lanState.hasPlus) {
+      toast('The Plus role is required to join a VIP Mesh lobby.', 'warning');
+      return;
+    }
     const password = suppliedPassword ?? (f.vipJoinPw?.value?.trim() || null);
     if (needsPassword && !password) {
       showPrompt(`Lobby ${roomCode} Password`, 'Enter lobby password', (pw) => {
@@ -1992,7 +2032,7 @@
       }, { password: true, confirmLabel: 'Join' });
       return;
     }
-    if (btn) btn.disabled = true;
+    setBtnBusy(btn, true, 'Connecting…');
     try {
       const res = await invoke('join_vip_room_cmd', {
         apiUrl: null,
@@ -2027,7 +2067,7 @@
         toast(msg, 'error');
       }
     } finally {
-      if (btn) btn.disabled = false;
+      setBtnBusy(btn, false);
     }
   }
 
@@ -2067,7 +2107,7 @@
       server_mode: modMode,
     };
     const btn = $('btn-srv-toggle');
-    if (btn) btn.disabled = true;
+    setBtnBusy(btn, true, 'Starting…');
     try {
       await invoke('start_lan_server', { config });
       if (s) s.serverRunning = true;
@@ -2076,7 +2116,7 @@
     } catch (err) {
       toast(cleanErr(err), 'error');
     } finally {
-      if (btn) btn.disabled = false;
+      setBtnBusy(btn, false);
     }
   }
 
@@ -2093,7 +2133,7 @@
       : hostIp;
     const hostTarget = hostIp === '0.0.0.0' ? `127.0.0.1:${port}` : `${hostIp}:${port}`;
 
-    if (btn) btn.disabled = true;
+    setBtnBusy(btn, true, 'Starting Server…');
     try {
       await invoke('start_lan_server', {
         config: {
@@ -2128,7 +2168,7 @@
     } catch (err) {
       toast(cleanErr(err), 'error');
     } finally {
-      if (btn) btn.disabled = false;
+      setBtnBusy(btn, false);
     }
   }
 
@@ -2598,22 +2638,13 @@
     $('sess-cmd-pill')?.addEventListener('click', () => copyText($('sess-cmd-pill')?.textContent, 'connect command'));
     $('btn-sess-leave')?.addEventListener('click', leaveLanSession);
 
-    const modeCards = Array.from(document.querySelectorAll('#sess-mode-cards .mode-card[data-smode]'));
-    modeCards.forEach((card) => {
-      card.addEventListener('click', () => {
-        setActiveInGroup(modeCards, card);
-        if (lanState.activeSession) {
-          lanState.activeSession.modMode = card.dataset.smode || 'vanilla';
-          const badge = $('sess-mod-badge');
-          if (badge) badge.textContent = modModeLabel(lanState.activeSession.modMode);
-        }
-      });
-    });
-
+    // Server mode is locked after creating the lobby (visual only, buttons disabled in enterLanSession).
     $('btn-srv-toggle')?.addEventListener('click', async () => {
       const s = lanState.activeSession;
       if (!s) return;
+      const btn = $('btn-srv-toggle');
       if (s.serverRunning) {
+        setBtnBusy(btn, true, 'Stopping…');
         try {
           await invoke('stop_lan_server');
           s.serverRunning = false;
@@ -2621,6 +2652,8 @@
           toast('Dedicated server stopped.', 'success');
         } catch (err) {
           toast(cleanErr(err), 'error');
+        } finally {
+          setBtnBusy(btn, false);
         }
       } else {
         await startDedicatedServerFromSession();
@@ -2992,7 +3025,7 @@
       },
       {
         label: 'LAN & Dedicated Lobbies',
-        sub: 'VIP Mesh & Direct LAN Hosting',
+        sub: 'VIP & Direct LAN Hosting',
         run: () => switchTab('lan'),
       },
       {

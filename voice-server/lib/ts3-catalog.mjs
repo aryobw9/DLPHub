@@ -11,7 +11,7 @@ export const ROLE_CATEGORIES = [
   { id: 'community', label: 'Community', hasPowers: false, max: 0, vipMax: 0, ids: ['18', '70', '71'] },
 ];
 
-export const GLOBAL_EVENT_ROLE_IDS = Object.freeze(['320', '324', '321', '322', '323']);
+export const GLOBAL_EVENT_ROLE_IDS = Object.freeze(['320', '324', '321', '322', '323', '325', '326']);
 export const GLOBAL_ROLE_IDS = Object.freeze(['global_owner', 'global_admin', ...GLOBAL_EVENT_ROLE_IDS]);
 export const HIDDEN_GLOBAL_ROLE_IDS = Object.freeze(['global_owner', 'global_admin']);
 export const GLOBAL_BADGE_CATEGORIES = Object.freeze(['rank', 'heroes', 'fun', 'matchmaking', 'community', 'events']);
@@ -167,7 +167,7 @@ export const GROUP_NAMES = {
   '97': 'Priest', '98': 'Nun', '101': 'Shay Toon',
   '85': 'Captain', '86': 'Hidden King', '87': 'Arch Mother',
   '18': 'DeadLock', '70': 'SteamVerified', '71': 'LIVE',
-  '320': 'VIP', '324': 'VIP+', '321': 'Tournament Winner', '322': 'MVP', '323': 'DLP Linked',
+  '320': 'VIP', '324': 'VIP+', '321': 'Tournament Winner', '322': 'MVP', '323': 'DLP Linked', '325': 'Plus', '326': 'Share Screen',
 };
 
 export const ROLE_EMOJIS = {
@@ -197,8 +197,8 @@ export const ROLE_EMOJIS = {
   '85': '⭐', '86': '♚', '87': '♛',
   // Community (3)
   '18': '🎯', '70': '☑️', '71': '🔴',
-  // Status & Events (3)
-  '320': '💎', '324': '👑', '321': '🏆', '322': '🥇', '323': '🔗',
+  // Status & Events (7)
+  '320': '💎', '324': '👑', '321': '🏆', '322': '🥇', '323': '🔗', '325': '⚡', '326': '🖥️',
 };
 
 export const RANK_TIER_TO_SGID = [
@@ -243,7 +243,7 @@ export function buildSeedRoles() {
       name: GROUP_NAMES[id] || `Group ${id}`,
       category: 'events',
       icon_key: String(id),
-      color: id === '320' ? '#eab308' : id === '324' ? '#f59e0b' : id === '323' ? '#38bdf8' : '#8b94a3',
+      color: id === '320' ? '#eab308' : id === '324' ? '#f59e0b' : id === '323' || id === '325' ? '#38bdf8' : id === '326' ? '#a78bfa' : '#8b94a3',
       permissions: {},
       sort_order: sort++,
     });

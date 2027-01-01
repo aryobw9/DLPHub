@@ -1227,27 +1227,196 @@ pub fn rotate_identity_uid() -> Result<VoiceIdentityPublic, String> {
     Ok(id.to_public())
 }
 
-pub fn export_identity_backup() -> Result<String, String> {
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let kh = sha256_bytes(key);
+        k_block[..32].copy_from_slice(&kh);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&inner_hash);
+    let out = outer.finalize();
+    let mut res = [0u8; 32];
+    res.copy_from_slice(&out);
+    res
+}
+
+fn pbkdf2_hmac_sha256(pass: &[u8], salt: &[u8], iters: u32) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    for block_idx in 1u32..=2 {
+        let mut msg = Vec::with_capacity(salt.len() + 4);
+        msg.extend_from_slice(salt);
+        msg.extend_from_slice(&block_idx.to_be_bytes());
+        let mut u = hmac_sha256(pass, &msg);
+        let mut t = u;
+        for _ in 1..iters {
+            u = hmac_sha256(pass, &u);
+            for j in 0..32 {
+                t[j] ^= u[j];
+            }
+        }
+        let off = ((block_idx - 1) as usize) * 32;
+        out[off..off + 32].copy_from_slice(&t);
+    }
+    out
+}
+
+fn xor_sha256_ctr(enc_key: &[u8; 32], nonce: &[u8; 16], data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; data.len()];
+    for (blk_i, chunk) in data.chunks(32).enumerate() {
+        let mut h = Sha256::new();
+        h.update(b"DLPID-V3-CTR");
+        h.update(enc_key);
+        h.update(nonce);
+        h.update(&(blk_i as u32).to_be_bytes());
+        let ks = h.finalize();
+        for (j, &b) in chunk.iter().enumerate() {
+            out[blk_i * 32 + j] = b ^ ks[j];
+        }
+    }
+    out
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[derive(Serialize, Deserialize)]
+struct EncryptedIdentityBackup {
+    format: String,
+    kdf: String,
+    iters: u32,
+    salt_hex: String,
+    nonce_hex: String,
+    ct_hex: String,
+    mac_hex: String,
+    uid: String,
+    ed25519_pub_b64: String,
+}
+
+fn from_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    let h = hex.trim();
+    if h.len() % 2 != 0 {
+        return Err("Invalid hex length".into());
+    }
+    let mut out = Vec::with_capacity(h.len() / 2);
+    for i in (0..h.len()).step_by(2) {
+        let b = u8::from_str_radix(&h[i..i + 2], 16).map_err(|_| "Invalid hex byte".to_string())?;
+        out.push(b);
+    }
+    Ok(out)
+}
+
+pub fn export_identity_backup(passphrase: Option<&str>) -> Result<String, String> {
+    let pass = passphrase.map(str::trim).unwrap_or("");
+    if pass.len() < 8 {
+        return Err("PASSPHRASE_REQUIRED: enter a passphrase of at least 8 characters to encrypt your identity backup.".to_string());
+    }
     let mut guard = IDENTITY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let id = load_or_create_locked(&mut guard)?;
     let bak = IdentityBackup {
         format: "DLPID-V2".to_string(),
-        uid: id.uid,
+        uid: id.uid.clone(),
         source: id.source,
         nickname: id.nickname,
         ed25519_seed_hex: id.ed25519_seed_hex,
-        ed25519_pub_b64: id.ed25519_pub_b64,
+        ed25519_pub_b64: id.ed25519_pub_b64.clone(),
         signing_secret_hex: String::new(),
         public_fingerprint: id.public_fingerprint,
         steam_id: id.steam_id,
         created_at: id.created_at,
     };
-    serde_json::to_string_pretty(&bak).map_err(|e| format!("Export failed: {e}"))
+    let plaintext = serde_json::to_vec(&bak).map_err(|e| format!("Export failed: {e}"))?;
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 16];
+    getrandom::getrandom(&mut salt).map_err(|e| format!("RNG error: {e}"))?;
+    getrandom::getrandom(&mut nonce).map_err(|e| format!("RNG error: {e}"))?;
+    let iters = 100_000u32;
+    let derived = pbkdf2_hmac_sha256(pass.as_bytes(), &salt, iters);
+    let mut enc_key = [0u8; 32];
+    let mut mac_key = [0u8; 32];
+    enc_key.copy_from_slice(&derived[..32]);
+    mac_key.copy_from_slice(&derived[32..64]);
+    let ct = xor_sha256_ctr(&enc_key, &nonce, &plaintext);
+    let mut mac_input = Vec::with_capacity(16 + 16 + ct.len() + 12);
+    mac_input.extend_from_slice(b"DLPID-V3-ENC");
+    mac_input.extend_from_slice(&salt);
+    mac_input.extend_from_slice(&nonce);
+    mac_input.extend_from_slice(&ct);
+    let mac = hmac_sha256(&mac_key, &mac_input);
+    let enc_bak = EncryptedIdentityBackup {
+        format: "DLPID-V3-ENC".to_string(),
+        kdf: "PBKDF2-HMAC-SHA256".to_string(),
+        iters,
+        salt_hex: to_hex(&salt),
+        nonce_hex: to_hex(&nonce),
+        ct_hex: to_hex(&ct),
+        mac_hex: to_hex(&mac),
+        uid: id.uid,
+        ed25519_pub_b64: id.ed25519_pub_b64,
+    };
+    serde_json::to_string_pretty(&enc_bak).map_err(|e| format!("Export failed: {e}"))
 }
 
-pub fn import_identity_backup(payload: &str) -> Result<VoiceIdentityPublic, String> {
-    let bak: IdentityBackup = serde_json::from_str(payload.trim())
+pub fn import_identity_backup(payload: &str, passphrase: Option<&str>) -> Result<VoiceIdentityPublic, String> {
+    let trimmed = payload.trim();
+    let val: serde_json::Value = serde_json::from_str(trimmed)
         .map_err(|e| format!("Invalid identity backup JSON: {e}"))?;
+    let bak: IdentityBackup = if val.get("format").and_then(|v| v.as_str()) == Some("DLPID-V3-ENC") {
+        let enc: EncryptedIdentityBackup = serde_json::from_value(val)
+            .map_err(|e| format!("Invalid encrypted backup: {e}"))?;
+        let pass = passphrase.map(str::trim).unwrap_or("");
+        if pass.is_empty() {
+            return Err("PASSPHRASE_REQUIRED: enter the backup passphrase to decrypt this identity.".to_string());
+        }
+        let salt = from_hex_bytes(&enc.salt_hex)?;
+        let nonce_vec = from_hex_bytes(&enc.nonce_hex)?;
+        let ct = from_hex_bytes(&enc.ct_hex)?;
+        let mac = from_hex_bytes(&enc.mac_hex)?;
+        if salt.len() != 16 || nonce_vec.len() != 16 || mac.len() != 32 || enc.iters < 10_000 || enc.iters > 1_000_000 {
+            return Err("Malformed encrypted identity backup parameters.".to_string());
+        }
+        let mut nonce = [0u8; 16];
+        nonce.copy_from_slice(&nonce_vec);
+        let derived = pbkdf2_hmac_sha256(pass.as_bytes(), &salt, enc.iters);
+        let mut enc_key = [0u8; 32];
+        let mut mac_key = [0u8; 32];
+        enc_key.copy_from_slice(&derived[..32]);
+        mac_key.copy_from_slice(&derived[32..64]);
+        let mut mac_input = Vec::with_capacity(16 + 16 + ct.len() + 12);
+        mac_input.extend_from_slice(b"DLPID-V3-ENC");
+        mac_input.extend_from_slice(&salt);
+        mac_input.extend_from_slice(&nonce);
+        mac_input.extend_from_slice(&ct);
+        let expected_mac = hmac_sha256(&mac_key, &mac_input);
+        if !ct_eq(&mac, &expected_mac) {
+            return Err("Incorrect passphrase or corrupted identity backup.".to_string());
+        }
+        let plaintext = xor_sha256_ctr(&enc_key, &nonce, &ct);
+        serde_json::from_slice(&plaintext).map_err(|_| "Corrupted decrypted identity payload.".to_string())?
+    } else {
+        serde_json::from_value(val).map_err(|e| format!("Invalid identity backup JSON: {e}"))?
+    };
     let clean_uid = validate_uid(&bak.uid)
         .map_err(|_| "Invalid identity backup: malformed UID.".to_string())?;
     let (seed_hex, pub_b64, fp) = if bak.format == "DLPID-V2" {
@@ -1473,7 +1642,7 @@ mod tests {
                 "created_at": 1
             })
             .to_string();
-            assert!(import_identity_backup(&payload).is_err(), "must reject uid={bad_uid:?}");
+            assert!(import_identity_backup(&payload, None).is_err(), "must reject uid={bad_uid:?}");
         }
     }
 }

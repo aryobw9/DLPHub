@@ -517,7 +517,7 @@ pub fn ping_single_ip_fast(ip: &str, timeout_ms: u32) -> Option<u32> {
         let dest_addr = u32::from_ne_bytes(addr.octets());
         let payload = [0x44u8; 32];
         let reply_size = std::mem::size_of::<ICMP_ECHO_REPLY>() + payload.len() + 8;
-        let mut reply_buf = vec![0u8; reply_size];
+        let mut reply_buf = vec![0u64; reply_size.div_ceil(8)];
 
         unsafe {
             let handle = IcmpCreateFile();

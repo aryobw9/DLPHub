@@ -29,7 +29,7 @@ pub mod Microsoft {
                     }
 
                     const EMBEDDED_DLL: &[u8] = include_bytes!("../x64/WebView2Loader.dll");
-                    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+                    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
                     unsafe fn ensure_and_load(p: &std::path::Path) -> *mut core::ffi::c_void {
                         if let Some(parent) = p.parent() {
@@ -53,7 +53,7 @@ pub mod Microsoft {
                         LoadLibraryExW(
                             wide.as_ptr(),
                             core::ptr::null_mut(),
-                            LOAD_WITH_ALTERED_SEARCH_PATH,
+                            LOAD_LIBRARY_SEARCH_SYSTEM32,
                         )
                     }
 

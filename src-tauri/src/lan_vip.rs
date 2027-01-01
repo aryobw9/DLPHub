@@ -340,6 +340,8 @@ pub struct VipDevice {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VipStatusResponse {
     pub is_vip: bool,
+    #[serde(default)]
+    pub has_plus: bool,
     pub days_remaining: Option<f64>,
     pub vip_until: Option<f64>,
     pub hwid: String,
@@ -589,6 +591,7 @@ pub async fn check_vip_license_status(
             let needs_sign_in = err.contains("SIGN_IN_REQUIRED");
             return Ok(VipStatusResponse {
                 is_vip: false,
+                has_plus: false,
                 days_remaining: None,
                 vip_until: None,
                 hwid,
@@ -618,6 +621,7 @@ pub async fn check_vip_license_status(
         Err(_) => {
             return Ok(VipStatusResponse {
                 is_vip: false,
+                has_plus: false,
                 days_remaining: None,
                 vip_until: None,
                 hwid,
@@ -632,6 +636,7 @@ pub async fn check_vip_license_status(
 
     let data: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
     let is_vip = data["is_vip"].as_bool().unwrap_or(false);
+    let has_plus = data["has_plus"].as_bool().unwrap_or(is_vip);
     let days_remaining = data["days_remaining"].as_f64();
     let vip_until = data["vip_until"].as_f64();
 
@@ -653,6 +658,7 @@ pub async fn check_vip_license_status(
 
     Ok(VipStatusResponse {
         is_vip,
+        has_plus,
         days_remaining,
         vip_until,
         hwid,
@@ -673,6 +679,7 @@ pub async fn create_vip_room(
     enable_sdr: Option<bool>,
     room_name: Option<String>,
     is_hidden: Option<bool>,
+    friends_only: Option<bool>,
     password: Option<String>,
     max_players: Option<usize>,
     account_token: Option<String>,
@@ -694,6 +701,7 @@ pub async fn create_vip_room(
         "mod_mode": clean_mod_mode,
         "enable_sdr": clean_enable_sdr,
         "is_hidden": is_hidden.unwrap_or(false),
+        "friends_only": friends_only.unwrap_or(false),
         "max_players": clean_max_players,
         "hwid": hwid
     });
@@ -857,6 +865,15 @@ pub async fn join_vip_room(
         start_client_relay(room_token, clean_nick.to_string(), relay_target, 27016).await?;
         "connect localhost:27016".to_string()
     } else {
+        // Strictly validate coordinator-supplied virtual IPs & subnet mask (defense against HTTP fallback MITM)
+        let is_valid_lan_ip = |s: &str| {
+            s.parse::<std::net::Ipv4Addr>()
+                .map(|a| a.octets()[0] == 10 && a.octets()[1] == 10 && a.octets()[3] != 0 && a.octets()[3] != 255)
+                .unwrap_or(false)
+        };
+        if !is_valid_lan_ip(&vip) || !is_valid_lan_ip(&host_vip) || mask != "255.255.255.0" {
+            return Err("Invalid virtual network parameters from coordinator".to_string());
+        }
         tauri::async_runtime::spawn_blocking(move || {
             start_lan_engine(room_token, &vip, &mask, &udp_server)
         })

@@ -1046,6 +1046,12 @@ export function createVoiceDb(dbPath) {
   if (!uploadMetaColumns.has('server_id')) {
     db.exec("ALTER TABLE uploads_meta ADD COLUMN server_id TEXT NOT NULL DEFAULT 'main';");
   }
+  if (!uploadMetaColumns.has('original_name')) {
+    db.exec("ALTER TABLE uploads_meta ADD COLUMN original_name TEXT NOT NULL DEFAULT '';");
+  }
+  if (!uploadMetaColumns.has('mime_type')) {
+    db.exec("ALTER TABLE uploads_meta ADD COLUMN mime_type TEXT NOT NULL DEFAULT '';");
+  }
   if (!channelColumns.has('is_temp_generator')) {
     db.exec('ALTER TABLE channels ADD COLUMN is_temp_generator INTEGER NOT NULL DEFAULT 0;');
   }
@@ -1166,11 +1172,27 @@ export function createVoiceDb(dbPath) {
     }
   }
 
-  // Ensure the DLP Linked role (323) exists on both fresh and migrated databases
+  // Ensure DLP Linked (323), Plus (325), and Share Screen (326) global roles exist on fresh & migrated DBs
   db.prepare(`
-    INSERT OR IGNORE INTO roles (id, name, category, icon_key, color, permissions_json, sort_order)
-    VALUES ('323', 'DLP Linked', 'events', '323', '#38bdf8', '{}', 90)
+    INSERT OR IGNORE INTO roles (id, name, category, icon_key, color, permissions_json, sort_order, scope, server_id)
+    VALUES ('323', 'DLP Linked', 'events', '323', '#38bdf8', '{}', 90, 'global', '')
   `).run();
+  db.prepare(`
+    INSERT OR IGNORE INTO roles (id, name, category, icon_key, color, permissions_json, sort_order, scope, server_id)
+    VALUES ('325', 'Plus', 'events', '325', '#38bdf8', '{}', 91, 'global', '')
+  `).run();
+  db.prepare(`
+    INSERT OR IGNORE INTO roles (id, name, category, icon_key, color, permissions_json, sort_order, scope, server_id)
+    VALUES ('326', 'Share Screen', 'events', '326', '#a78bfa', '{}', 92, 'global', '')
+  `).run();
+  db.prepare("UPDATE roles SET scope = 'global', server_id = '' WHERE id IN ('323', '325', '326')").run();
+
+  // One-time migration: grant the default Plus role (325) to all existing users
+  const plusSeeded = db.prepare("SELECT value FROM server_config WHERE key = 'plus_role_seeded_v1'").get();
+  if (!plusSeeded) {
+    db.exec("INSERT OR IGNORE INTO user_roles (uid, role_id) SELECT uid, '325' FROM users");
+    db.prepare("INSERT OR REPLACE INTO server_config (key, value) VALUES ('plus_role_seeded_v1', '1')").run();
+  }
 
   // ---------- Multi-Server & Global Role Seed / Migration (idempotent) ----------
   const ownerEnv = (process.env.DLP_OWNER_UID || '').trim();
@@ -2433,7 +2455,11 @@ export function createVoiceDb(dbPath) {
           if (w.question !== undefined) out.question = String(w.question).slice(0, 240);
           if (Array.isArray(w.options)) out.options = w.options.slice(0, 8).map((o) => String(o).slice(0, 80));
           if (Array.isArray(w.items)) out.items = w.items.slice(0, 16).map((it) => String(it).slice(0, 240));
-          if (Array.isArray(w.links)) out.links = w.links.slice(0, 8).map((l) => ({ label: String(l?.label || '').slice(0, 48), url: String(l?.url || '').slice(0, 250) }));
+          if (Array.isArray(w.links)) out.links = w.links.slice(0, 8).map((l) => {
+            const rawUrl = String(l?.url || '').trim().slice(0, 250);
+            const safeUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : '';
+            return { label: String(l?.label || '').slice(0, 48), url: safeUrl };
+          });
           if (w.max_slots !== undefined) out.max_slots = clampInt(w.max_slots, 0, 100, 6);
           return out;
         }).filter(Boolean)
@@ -2806,7 +2832,8 @@ export function createVoiceDb(dbPath) {
       db.prepare("DELETE FROM user_roles WHERE uid = ? AND role_id = '323'").run(cleanUid);
     }
     invalidateUserRolesCache(cleanUid);
-    return getUser(cleanUid, { includePrivate: true });
+    // Never attach last_ip/hwid to user objects returned for public broadcast
+    return getUser(cleanUid, { includePrivate: false });
   }
 
   function verifyUserLogin(nickname, password) {
@@ -2874,8 +2901,9 @@ export function createVoiceDb(dbPath) {
         }
 
         const insRole = db.prepare('INSERT OR IGNORE INTO user_roles (uid, role_id) VALUES (?, ?)');
-        insRole.run(uid, '16'); // Normal
-        insRole.run(uid, '18'); // DeadLock
+        insRole.run(uid, '16');  // Normal
+        insRole.run(uid, '18');  // DeadLock
+        insRole.run(uid, '325'); // Plus (default for everyone)
 
         // Auto-enroll new user into default main server
         db.prepare("INSERT OR IGNORE INTO server_members (server_id, uid, joined_at) VALUES ('main', ?, ?)").run(uid, now);
@@ -2926,18 +2954,31 @@ export function createVoiceDb(dbPath) {
     return removed;
   }
 
-  function recordUploadMeta({ filename, owner_uid = '', size_bytes = 0, is_temp = 0, expires_at = 0, bot_id = '', server_id = 'main' }) {
+  function recordUploadMeta({ filename, owner_uid = '', size_bytes = 0, is_temp = 0, expires_at = 0, bot_id = '', server_id = 'main', original_name = '', mime_type = '' }) {
     db.prepare(`
-      INSERT INTO uploads_meta (filename, owner_uid, size_bytes, is_temp, expires_at, bot_id, server_id, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO uploads_meta (filename, owner_uid, size_bytes, is_temp, expires_at, bot_id, server_id, original_name, mime_type, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(filename) DO UPDATE SET
         owner_uid = excluded.owner_uid,
         size_bytes = excluded.size_bytes,
         is_temp = excluded.is_temp,
         expires_at = excluded.expires_at,
         bot_id = excluded.bot_id,
-        server_id = excluded.server_id
-    `).run(String(filename), String(owner_uid || ''), Number(size_bytes || 0), is_temp ? 1 : 0, Number(expires_at || 0), String(bot_id || ''), String(server_id || 'main'), Date.now());
+        server_id = excluded.server_id,
+        original_name = CASE WHEN excluded.original_name != '' THEN excluded.original_name ELSE uploads_meta.original_name END,
+        mime_type = CASE WHEN excluded.mime_type != '' THEN excluded.mime_type ELSE uploads_meta.mime_type END
+    `).run(
+      String(filename),
+      String(owner_uid || ''),
+      Number(size_bytes || 0),
+      is_temp ? 1 : 0,
+      Number(expires_at || 0),
+      String(bot_id || ''),
+      String(server_id || 'main'),
+      String(original_name || '').slice(0, 140),
+      String(mime_type || '').slice(0, 80),
+      Date.now()
+    );
   }
 
   function getUserUploadBytes(ownerUid) {
@@ -3121,7 +3162,7 @@ export function createVoiceDb(dbPath) {
     }
   }
 
-  function validateAndSetRoles(uid, roleIds, { heroesOnly = false, actorIsGlobalAdmin = true } = {}) {
+  function validateAndSetRoles(uid, roleIds, { heroesOnly = false, actorIsGlobalAdmin = true, serverId = null } = {}) {
     const existingRoles = getUserRoles(uid);
     const vip = isUserVip(uid) || (!heroesOnly && actorIsGlobalAdmin && roleIds.includes('320'));
     const cfg = getServerConfig();
@@ -3160,16 +3201,23 @@ export function createVoiceDb(dbPath) {
       return { ok: false, error: `Maximum ${funMax} Fun roles allowed.` };
     }
 
-    const allRoleRows = db.prepare('SELECT id, scope FROM roles').all();
+    const allRoleRows = db.prepare('SELECT id, scope, server_id FROM roles').all();
     const validIds = new Set(allRoleRows.map((r) => r.id));
+    const roleById = new Map(allRoleRows.map((r) => [r.id, r]));
     const globalRoleIds = new Set(allRoleRows.filter((r) => r.scope === 'global').map((r) => r.id));
     let filtered = clean.filter((id) => validIds.has(id));
     // Always preserve dedicated global event/status roles (managed strictly via global_role:assign with timers).
-    const protectedGlobal = new Set(['320', '324', '321', '322', '323']);
+    const protectedGlobal = new Set(['320', '324', '321', '322', '323', '325', '326']);
     if (!actorIsGlobalAdmin) {
-      // Non-global callers can NEVER assign or remove scope='global' roles.
-      const preservedGlobal = existingRoles.filter((id) => globalRoleIds.has(id));
-      filtered = [...new Set([...filtered.filter((id) => !globalRoleIds.has(id)), ...preservedGlobal])];
+      // Non-global callers can ONLY mutate roles belonging to their active `serverId`,
+      // never global roles or roles from other servers.
+      const scopedSid = serverId ? String(serverId) : 'main';
+      const isMutable = (id) => {
+        const r = roleById.get(id);
+        return Boolean(r && r.scope !== 'global' && String(r.server_id || 'main') === scopedSid && id !== `${scopedSid}_owner` && id !== '72');
+      };
+      const preserved = existingRoles.filter((id) => !isMutable(id));
+      filtered = [...new Set([...filtered.filter((id) => isMutable(id)), ...preserved])];
     } else {
       const preservedEvents = existingRoles.filter((id) => protectedGlobal.has(id));
       filtered = [...new Set([...filtered.filter((id) => !protectedGlobal.has(id)), ...preservedEvents])];
@@ -3255,6 +3303,13 @@ export function createVoiceDb(dbPath) {
     return formatMessageRow(row, reacts);
   }
 
+  function getChannelServerId(channelId) {
+    const chId = String(channelId || '').trim();
+    if (!chId || chId === 'all' || chId === '9' || chId === 'support' || chId === 'announcements') return 'main';
+    if (chId.startsWith('all:')) return chId.slice(4) || 'main';
+    return String(getChannelById(chId)?.server_id || 'main');
+  }
+
   function searchMessages({ q, channelId, senderUid, pinnedOnly, limit = 50, requesterUid } = {}) {
     const where = [];
     const params = [];
@@ -3298,7 +3353,16 @@ export function createVoiceDb(dbPath) {
       SELECT m.* FROM messages m ${joinSql} ${whereSql} ORDER BY m.created_at DESC LIMIT ?
     `).all(...params, safeLimit);
     if (requesterUid) {
-      rows = rows.filter((r) => String(r.channel_id).startsWith('dm:') || r.channel_id === 'all' || r.channel_id === '9' || evaluateChannelPerm(requesterUid, r.channel_id, 'view') !== 'deny');
+      const isGlobal = isGlobalAdmin(requesterUid);
+      rows = rows.filter((r) => {
+        const chId = String(r.channel_id);
+        if (chId.startsWith('dm:')) return true;
+        const srvId = chId.startsWith('all:') ? chId.slice(4) : getChannelServerId(chId);
+        if (!isGlobal && srvId !== 'main' && (!isServerMember(srvId, requesterUid) || isServerBanned(srvId, requesterUid))) {
+          return false;
+        }
+        return chId === 'all' || chId === '9' || chId.startsWith('all:') || evaluateChannelPerm(requesterUid, chId, 'view') !== 'deny';
+      });
     }
     const reacts = getReactionsForMessages(rows.map((r) => r.id));
     return rows.map((r) => formatMessageRow(r, reacts));
@@ -3313,6 +3377,7 @@ export function createVoiceDb(dbPath) {
 
   function getAllPinsByChannel(requesterUid = '') {
     const out = {};
+    const isGlobal = requesterUid ? isGlobalAdmin(requesterUid) : false;
     for (const r of db.prepare('SELECT channel_id, message_id, pinned_by, pinned_at FROM pinned_messages ORDER BY pinned_at DESC').all()) {
       const chId = String(r.channel_id);
       if (chId.startsWith('dm:')) {
@@ -3320,8 +3385,12 @@ export function createVoiceDb(dbPath) {
         if (!requesterUid || !parts || (parts[0] !== requesterUid && parts[1] !== requesterUid)) {
           continue;
         }
-      } else if (requesterUid && chId !== 'all' && chId !== '9') {
-        if (evaluateChannelPerm(requesterUid, chId, 'view') === 'deny') {
+      } else if (requesterUid) {
+        const srvId = chId.startsWith('all:') ? chId.slice(4) : getChannelServerId(chId);
+        if (!isGlobal && srvId !== 'main' && (!isServerMember(srvId, requesterUid) || isServerBanned(srvId, requesterUid))) {
+          continue;
+        }
+        if (chId !== 'all' && chId !== '9' && !chId.startsWith('all:') && evaluateChannelPerm(requesterUid, chId, 'view') === 'deny') {
           continue;
         }
       }
@@ -3725,7 +3794,8 @@ export function createVoiceDb(dbPath) {
   // ---------- Admin Channel & Role CRUD ----------
   function createChannel(payload) {
     const sid = String(payload.server_id || 'main').trim() || 'main';
-    const id = payload.id || 'ch-' + crypto.randomUUID().slice(0, 8);
+    // Always generate a server-side channel ID to prevent hijacking reserved virtual IDs ('all', 'support', 'announcements')
+    const id = 'ch-' + crypto.randomUUID().slice(0, 8);
     const maxSort = db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM channels WHERE server_id = ?').get(sid).m;
     const kind = ['voice', 'text', 'divider', 'info'].includes(payload.kind) ? payload.kind : 'voice';
     const cfg = getServerConfig();
@@ -3851,14 +3921,15 @@ export function createVoiceDb(dbPath) {
   function cloneChannel(id) {
     const src = db.prepare('SELECT * FROM channels WHERE id = ?').get(String(id));
     if (!src) return null;
+    const sid = src.server_id || 'main';
     const newId = 'ch-' + crypto.randomUUID().slice(0, 8);
     const newName = `${src.name} (Copy)`.slice(0, 64);
     db.exec('BEGIN');
     try {
-      db.prepare('UPDATE channels SET sort_order = sort_order + 1 WHERE sort_order > ?').run(src.sort_order);
+      db.prepare('UPDATE channels SET sort_order = sort_order + 1 WHERE server_id = ? AND sort_order > ?').run(sid, src.sort_order);
       db.prepare(`
-        INSERT INTO channels (id, parent_id, name, kind, divider_style, topic, codec, bitrate, max_users, password_hash, is_locked, is_default, sort_order, is_temp_generator, temp_template, temp_max_users, is_temp, temp_owner_uid, banner_card_json, slowmode_sec, needed_join_power)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, '', ?, ?, ?)
+        INSERT INTO channels (id, parent_id, name, kind, divider_style, topic, codec, bitrate, max_users, password_hash, is_locked, is_default, sort_order, is_temp_generator, temp_template, temp_max_users, is_temp, temp_owner_uid, banner_card_json, slowmode_sec, needed_join_power, server_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, '', ?, ?, ?, ?)
       `).run(
         newId,
         src.parent_id,
@@ -3877,7 +3948,8 @@ export function createVoiceDb(dbPath) {
         Number(src.temp_max_users || 0),
         src.banner_card_json || '',
         clampInt(src.slowmode_sec, 0, 3600, 0),
-        clampInt(src.needed_join_power, 0, 100, 0)
+        clampInt(src.needed_join_power, 0, 100, 0),
+        sid
       );
       const perms = db.prepare('SELECT role_id, perm_key, mode FROM channel_permissions WHERE channel_id = ?').all(src.id);
       const insPerm = db.prepare('INSERT INTO channel_permissions (channel_id, role_id, perm_key, mode) VALUES (?, ?, ?, ?)');
@@ -3893,6 +3965,7 @@ export function createVoiceDb(dbPath) {
 
   function createTempChannel(generatorCh, ownerUser) {
     if (!generatorCh) return null;
+    const sid = generatorCh.server_id || 'main';
     const ownerName = (ownerUser?.nickname || 'Player').trim() || 'Player';
     const ownerUid = ownerUser?.uid || '';
     const template = generatorCh.temp_template || "{user}'s Room";
@@ -3903,10 +3976,10 @@ export function createVoiceDb(dbPath) {
     const genSort = Number(generatorCh.sort_order || 0);
     db.exec('BEGIN');
     try {
-      db.prepare('UPDATE channels SET sort_order = sort_order + 1 WHERE sort_order > ?').run(genSort);
+      db.prepare('UPDATE channels SET sort_order = sort_order + 1 WHERE server_id = ? AND sort_order > ?').run(sid, genSort);
       db.prepare(`
-        INSERT INTO channels (id, parent_id, name, kind, divider_style, topic, codec, bitrate, max_users, password_hash, is_locked, is_default, sort_order, is_temp_generator, temp_template, temp_max_users, is_temp, temp_owner_uid)
-        VALUES (?, ?, ?, 'voice', '', ?, 'opus', ?, ?, NULL, 0, 0, ?, 0, '', 0, 1, ?)
+        INSERT INTO channels (id, parent_id, name, kind, divider_style, topic, codec, bitrate, max_users, password_hash, is_locked, is_default, sort_order, is_temp_generator, temp_template, temp_max_users, is_temp, temp_owner_uid, server_id)
+        VALUES (?, ?, ?, 'voice', '', ?, 'opus', ?, ?, NULL, 0, 0, ?, 0, '', 0, 1, ?, ?)
       `).run(
         id,
         generatorCh.parent_id || null,
@@ -3915,7 +3988,8 @@ export function createVoiceDb(dbPath) {
         bitrate,
         maxUsers,
         genSort + 1,
-        ownerUid
+        ownerUid,
+        sid
       );
       db.exec('COMMIT');
     } catch (e) {
@@ -3947,14 +4021,17 @@ export function createVoiceDb(dbPath) {
     return { ok: true };
   }
 
-  function reorderChannels(orderIds) {
+  function reorderChannels(orderIds, serverId = null) {
     if (!Array.isArray(orderIds)) return;
     db.exec('BEGIN');
     try {
-      const stmt = db.prepare('UPDATE channels SET sort_order=? WHERE id=?');
+      const stmt = serverId
+        ? db.prepare('UPDATE channels SET sort_order=? WHERE id=? AND server_id=?')
+        : db.prepare('UPDATE channels SET sort_order=? WHERE id=?');
       let sort = 10;
       for (const id of orderIds) {
-        stmt.run(sort, String(id));
+        if (serverId) stmt.run(sort, String(id), String(serverId));
+        else stmt.run(sort, String(id));
         sort += 10;
       }
       db.exec('COMMIT');
@@ -3985,9 +4062,10 @@ export function createVoiceDb(dbPath) {
           : sanitizeMainRolePerms(payload.permissions || {}))
       : {};
     const maxSort = db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM roles').get().m;
+    const safeColor = HEX_COLOR_RE.test(String(payload.color || '').trim()) ? String(payload.color).trim() : '#8b94a3';
     db.prepare(
       'INSERT INTO roles (id, name, category, icon_key, icon_url, color, permissions_json, sort_order, scope, server_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-    ).run(id, String(payload.name || 'New Role').slice(0, 40), category, String(payload.icon_key || '18'), iconUrl, String(payload.color || '#8b94a3'), JSON.stringify(perms), maxSort + 1, scope, serverId);
+    ).run(id, String(payload.name || 'New Role').slice(0, 40), category, String(payload.icon_key || '18'), iconUrl, safeColor, JSON.stringify(perms), maxSort + 1, scope, serverId);
     invalidateUserRolesCache();
     return listRoles(null, { includeHiddenGlobal: true }).find((r) => r.id === id);
   }
@@ -4008,12 +4086,15 @@ export function createVoiceDb(dbPath) {
           : sanitizeMainRolePerms(rawPerms)
       );
     }
+    const nextColor = patch.color !== undefined
+      ? (HEX_COLOR_RE.test(String(patch.color).trim()) ? String(patch.color).trim() : (cur.color || '#8b94a3'))
+      : cur.color;
     db.prepare(
       'UPDATE roles SET name=?, category=?, color=?, icon_url=?, permissions_json=? WHERE id=?'
     ).run(
       patch.name !== undefined ? String(patch.name).slice(0, 40) : cur.name,
       category,
-      patch.color !== undefined ? String(patch.color) : cur.color,
+      nextColor,
       iconUrl,
       permsJson,
       id
@@ -4023,11 +4104,12 @@ export function createVoiceDb(dbPath) {
   }
 
   function deleteRole(id) {
-    if (['72', '16', '17', 'global_owner', 'global_admin'].includes(String(id))) {
-      return { ok: false, error: 'Cannot delete core system role.' };
+    const cleanId = String(id);
+    if (['72', '16', '17', 'global_owner', 'global_admin', '320', '324', '325', '326'].includes(cleanId) || cleanId.endsWith('_owner')) {
+      return { ok: false, error: 'Cannot delete core or server-owner role.' };
     }
-    db.prepare('DELETE FROM channel_permissions WHERE role_id=?').run(String(id));
-    db.prepare('DELETE FROM roles WHERE id=?').run(String(id));
+    db.prepare('DELETE FROM channel_permissions WHERE role_id=?').run(cleanId);
+    db.prepare('DELETE FROM roles WHERE id=?').run(cleanId);
     invalidateChannelPermsCache();
     invalidateUserRolesCache();
     return { ok: true };
@@ -4132,13 +4214,20 @@ export function createVoiceDb(dbPath) {
     return db.prepare(`SELECT * FROM user_reports ${whereSql} ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, id DESC LIMIT ?`).all(...params, lim);
   }
 
-  function resolveReport(id, resolvedBy, resolutionNote = '', status = 'resolved') {
+  function resolveReport(id, resolvedBy, resolutionNote = '', status = 'resolved', serverId = null) {
     const nextStatus = status === 'dismissed' ? 'dismissed' : 'resolved';
     const numId = Number(id);
     if (!Number.isFinite(numId)) return null;
-    db.prepare(`
-      UPDATE user_reports SET status = ?, resolved_by = ?, resolution_note = ?, resolved_at = ? WHERE id = ?
-    `).run(nextStatus, String(resolvedBy || '').slice(0, 64), String(resolutionNote || '').slice(0, 300), Date.now(), numId);
+    if (serverId) {
+      const res = db.prepare(`
+        UPDATE user_reports SET status = ?, resolved_by = ?, resolution_note = ?, resolved_at = ? WHERE id = ? AND server_id = ?
+      `).run(nextStatus, String(resolvedBy || '').slice(0, 64), String(resolutionNote || '').slice(0, 300), Date.now(), numId, String(serverId));
+      if (!res.changes) return null;
+    } else {
+      db.prepare(`
+        UPDATE user_reports SET status = ?, resolved_by = ?, resolution_note = ?, resolved_at = ? WHERE id = ?
+      `).run(nextStatus, String(resolvedBy || '').slice(0, 64), String(resolutionNote || '').slice(0, 300), Date.now(), numId);
+    }
     return db.prepare('SELECT * FROM user_reports WHERE id = ?').get(numId);
   }
 
@@ -4639,8 +4728,10 @@ export function createVoiceDb(dbPath) {
     return { ok: true, emoji: { id, name: cleanName, kind: cleanKind, url: cleanUrl, created_by: String(created_by || ''), server_id: sid, created_at } };
   }
 
-  function deleteCustomEmoji(id) {
-    const info = db.prepare('DELETE FROM custom_emojis WHERE id = ?').run(String(id || ''));
+  function deleteCustomEmoji(id, serverId = null) {
+    const info = serverId
+      ? db.prepare('DELETE FROM custom_emojis WHERE id = ? AND server_id = ?').run(String(id || ''), String(serverId))
+      : db.prepare('DELETE FROM custom_emojis WHERE id = ?').run(String(id || ''));
     return info.changes > 0;
   }
 
@@ -4989,6 +5080,7 @@ export function createVoiceDb(dbPath) {
     exportServerTemplate,
     importServerTemplate,
     getDbCounts,
+    getChannelServerId,
     createChannel,
     updateChannel,
     cloneChannel,

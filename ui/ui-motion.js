@@ -21,7 +21,14 @@
     return REDUCED_MQ && REDUCED_MQ.matches ? 'reduced' : 'full';
   }
 
+  function isXmasSeason(now = new Date()) {
+    const m = now.getMonth(); // 0 = Jan, 11 = Dec
+    const d = now.getDate();
+    return (m === 11 && d >= 28) || (m === 0 && d <= 13);
+  }
+
   function resolveInitialXmas() {
+    if (!isXmasSeason()) return 'off';
     try {
       const saved = localStorage.getItem(XMAS_STORAGE_KEY);
       if (saved === 'off' || saved === 'whisper' || saved === 'cozy') return saved;

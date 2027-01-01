@@ -115,13 +115,31 @@ pub async fn apply_fps_only_cmd(path: String, fps_limit: Option<String>) -> Resu
     .map_err(|e| e.to_string())?
 }
 
+fn require_main_window(window: &tauri::Window) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Command is only permitted from the main window".into());
+    }
+    Ok(())
+}
+
+fn is_safe_local_disk_path(p: &str) -> bool {
+    let trimmed = p.trim();
+    if trimmed.is_empty() || trimmed.starts_with("\\\\") || trimmed.starts_with("//") || trimmed.starts_with("\\??\\") {
+        return false;
+    }
+    matches!(
+        std::path::Path::new(trimmed).components().next(),
+        Some(std::path::Component::Prefix(pref)) if matches!(pref.kind(), std::path::Prefix::Disk(_))
+    )
+}
+
 fn resolve_path(path: &str) -> Result<String, String> {
     let p = if path.trim().is_empty() {
         settings::load().last_path.unwrap_or_default()
     } else {
         path.to_string()
     };
-    if p.is_empty() || !std::path::Path::new(&p).join("game").join("citadel").is_dir() {
+    if !is_safe_local_disk_path(&p) || !std::path::Path::new(&p).join("game").join("citadel").is_dir() {
         return Err("no valid Deadlock path — locate the game first".into());
     }
     Ok(p)
@@ -536,7 +554,7 @@ pub(crate) fn validate_external_url(raw: &str) -> Result<url::Url, String> {
     let path = parsed.path().to_ascii_lowercase();
     let allowed = match host.as_str() {
         "github.com" => path.starts_with("/aryobw9/dlphub/"),
-        "objects.githubusercontent.com" | "deadlockpersian.com" | "deadlockpersian.ir" => true,
+        "deadlockpersian.com" | "deadlockpersian.ir" => true,
         _ => false,
     };
     if !allowed {
@@ -853,6 +871,7 @@ pub async fn create_vip_room_cmd(
     enable_sdr: Option<bool>,
     room_name: Option<String>,
     is_hidden: Option<bool>,
+    friends_only: Option<bool>,
     password: Option<String>,
     max_players: Option<usize>,
     account_token: Option<String>,
@@ -866,6 +885,7 @@ pub async fn create_vip_room_cmd(
         enable_sdr,
         room_name,
         is_hidden,
+        friends_only,
         password,
         max_players,
         resolve_account_token(account_token),
@@ -1309,30 +1329,40 @@ pub async fn rotate_voice_identity_cmd() -> Result<crate::identity::VoiceIdentit
 }
 
 #[tauri::command]
-pub async fn export_voice_identity_cmd() -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(crate::identity::export_identity_backup)
+pub async fn export_voice_identity_cmd(
+    window: tauri::Window,
+    passphrase: Option<String>,
+) -> Result<String, String> {
+    require_main_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || crate::identity::export_identity_backup(passphrase.as_deref()))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub async fn import_voice_identity_cmd(
+    window: tauri::Window,
     payload: String,
+    passphrase: Option<String>,
 ) -> Result<crate::identity::VoiceIdentityPublic, String> {
-    tauri::async_runtime::spawn_blocking(move || crate::identity::import_identity_backup(&payload))
+    require_main_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || crate::identity::import_identity_backup(&payload, passphrase.as_deref()))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub async fn update_identity_links_cmd(
+    window: tauri::Window,
     nickname: Option<String>,
     steam_id: Option<String>,
-    website_token: Option<String>,
+    _website_token: Option<String>,
     website_friend_code: Option<String>,
 ) -> Result<crate::identity::VoiceIdentityPublic, String> {
+    require_main_window(&window)?;
+    // Never accept website_token mutations from JS (prevent session fixation); only OTP commands may seal it.
     tauri::async_runtime::spawn_blocking(move || {
-        crate::identity::update_identity_links(nickname, steam_id, website_token, website_friend_code)
+        crate::identity::update_identity_links(nickname, steam_id, None, website_friend_code)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1612,7 +1642,7 @@ mod tests {
     fn validate_external_url_enforces_allowlist_and_hygiene() {
         assert!(validate_external_url("https://github.com/aryobw9/DLPHub/releases/latest").is_ok());
         assert!(validate_external_url("https://deadlockpersian.com/download").is_ok());
-        assert!(validate_external_url("https://objects.githubusercontent.com/file.exe").is_ok());
+        assert!(validate_external_url("https://objects.githubusercontent.com/file.exe").is_err());
         assert!(validate_external_url("http://deadlockpersian.com/download").is_err());
         assert!(validate_external_url("https://github.com/evil/repo/releases").is_err());
         assert!(validate_external_url("https://evil.example/payload").is_err());

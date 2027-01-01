@@ -358,10 +358,9 @@
               <div class="page-head">
                 <div>
                   <h1 class="page-title">LAN &amp; Dedicated Lobbies</h1>
-                  <p class="page-sub">Host or join Iran VIP mesh lobbies and direct local network sessions.</p>
                 </div>
                 <div class="seg-tabs" id="lan-mode-tabs">
-                  <button type="button" class="seg-tab active" data-lan-tab="vip">VIP Mesh Servers</button>
+                  <button type="button" class="seg-tab active" data-lan-tab="vip">VIP</button>
                   <button type="button" class="seg-tab" data-lan-tab="direct">Direct LAN</button>
                 </div>
               </div>
@@ -385,7 +384,10 @@
                       <input id="vip-pw-in" type="password" class="field hidden" placeholder="Lobby password" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
                     </div>
                     <div class="inset-card row-between col-span-full flex-wrap gap-md">
-                      <div><label class="row-gap-sm cursor-pointer"><input type="checkbox" class="chk" /><span class="strong-sm">Hidden Lobby (join via 6-digit code only)</span></label><div class="muted-xs mt-xs">Hidden rooms are excluded from the public VIP lobby browser.</div></div>
+                      <div class="row-gap-md flex-wrap">
+                        <label class="row-gap-sm cursor-pointer"><input type="checkbox" id="vip-hidden-chk" class="chk" /><span class="strong-sm">Hide button</span></label>
+                        <label class="row-gap-sm cursor-pointer"><input type="checkbox" id="vip-friends-only" class="chk" /><span class="strong-sm">Friends only</span></label>
+                      </div>
                       <button type="button" class="btn btn-primary" id="btn-vip-create">Connect &amp; Create Lobby</button>
                     </div>
                   </div>
@@ -434,7 +436,7 @@
                 <div id="sess-host-view" class="grid-lan-session">
                   <div class="panel-card stack-md">
                     <div class="row-between"><strong class="strong-md">Dedicated Server Controls</strong><span class="badge-green" id="sess-srv-badge">RUNNING</span></div>
-                    <div class="grid-2" id="sess-mode-cards"><button type="button" class="mode-card active" data-smode="vanilla">DeadWorks</button><button type="button" class="mode-card" data-smode="none">Direct</button></div>
+                    <div class="grid-2" id="sess-mode-cards" title="Server mode is locked after creating the lobby"><button type="button" class="mode-card active" data-smode="vanilla" disabled>DeadWorks</button><button type="button" class="mode-card" data-smode="none" disabled>Direct</button></div>
                     <div class="grid-2"><div class="stack-xs"><label class="field-label">Map</label><input class="field mono-xs" value="dl_midtown" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" /></div><div class="stack-xs"><label class="field-label">Max Players</label><input type="number" class="field tabular" value="12" min="1" max="16" /></div></div>
                     <div class="row-gap-sm flex-wrap"><button type="button" class="btn btn-danger-solid" id="btn-srv-toggle">Stop Dedicated Server</button><button type="button" class="btn btn-primary" id="btn-sess-host-launch">Join Server &amp; Launch</button></div>
                     <div class="border-top pt-sm stack-sm">

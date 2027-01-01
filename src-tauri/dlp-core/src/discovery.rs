@@ -116,7 +116,13 @@ pub fn find_game() -> Option<Found> {
 /// the `game` folder, or the `game\citadel` folder.
 pub fn validate_manual(path: &str) -> Option<Found> {
     let raw = path.trim();
-    if raw.is_empty() {
+    if raw.is_empty() || raw.starts_with("\\\\") || raw.starts_with("//") || raw.starts_with("\\??\\") {
+        return None;
+    }
+    if !matches!(
+        Path::new(raw).components().next(),
+        Some(std::path::Component::Prefix(pref)) if matches!(pref.kind(), std::path::Prefix::Disk(_))
+    ) {
         return None;
     }
     let trimmed = raw.trim_end_matches(['/', '\\']);

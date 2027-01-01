@@ -4294,6 +4294,7 @@
 
     async handleOffer(fromUid, sdp, isWhisper = false) {
       if (isWhisper) {
+        if (!this.inVoice || this.deafened) return;
         this.incomingWhispers.add(fromUid);
         this._applyOutputVolumes();
         this._ensureLoop();

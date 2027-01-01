@@ -103,21 +103,23 @@
     return [...arr].map((b) => b.toString(16).padStart(2, '0')).join('');
   }
 
-  function loadOrCreateWebEd25519() {
+  function loadOrCreateWebEd25519({ rotate = false } = {}) {
     const ed = window.DLP_ED25519;
     if (!ed) return null;
-    try {
-      const saved = JSON.parse(localStorage.getItem(WEB_ED25519_KEY) || 'null');
-      if (saved?.seedB64 && saved?.publicKeyB64) return saved;
-    } catch {}
+    if (!rotate) {
+      try {
+        const saved = JSON.parse(localStorage.getItem(WEB_ED25519_KEY) || 'null');
+        if (saved?.seedB64 && saved?.publicKeyB64) return saved;
+      } catch {}
+    }
     const kp = ed.generateKeypair();
     const stored = { seedB64: kp.seedB64, publicKeyB64: kp.publicKeyB64 };
     try { localStorage.setItem(WEB_ED25519_KEY, JSON.stringify(stored)); } catch {}
     return stored;
   }
 
-  function createWebIdentity(nickname = 'Player') {
-    const kp = loadOrCreateWebEd25519();
+  function createWebIdentity(nickname = 'Player', { rotateKey = false } = {}) {
+    const kp = loadOrCreateWebEd25519({ rotate: rotateKey });
     const id = {
       format: 'DLPID-V2',
       uid: randomBase64(20),
@@ -760,7 +762,8 @@
       const baseOrigin = new URL(httpBase()).origin;
       const parsed = new URL(s);
       if (parsed.origin === baseOrigin && /^(?:\/voice)?\/uploads\/[a-f0-9-]{8,64}\.(png|jpg|jpeg|webp|gif|mp4|webm|ogg|mp3|wav|pdf|txt|zip|7z|rar)$/i.test(parsed.pathname)) {
-        return parsed.href;
+        // Strip query/hash to prevent CSS url('...') breakout in style attributes
+        return `${parsed.origin}${parsed.pathname}`;
       }
     } catch {}
     return '';
@@ -790,32 +793,57 @@
     };
   }
 
-  async function uploadLargeMediaFile(file, { tempVoice = false } = {}) {
-    const headers = {
-      'Content-Type': 'application/octet-stream',
-      'X-Server-Id': st.activeServerId || 'main',
-      'X-Temp-Voice': tempVoice ? '1' : '0',
-      'X-Original-Name': encodeURIComponent(file.name || 'file'),
-    };
-    if (st.uploadToken) headers['X-Upload-Token'] = st.uploadToken;
-    const res = await fetch(`${httpBase()}/api/upload-large`, {
-      method: 'POST',
-      headers,
-      body: file,
+  function canSelfSendFiles() {
+    const me = st.self;
+    if (!me) return false;
+    return isGlobalAdmin() || Boolean(me.is_vip || me.is_vip_plus || userHasRole(me, '320') || userHasRole(me, '324'));
+  }
+
+  function canSelfShareScreen() {
+    const me = st.self;
+    if (!me) return false;
+    return isGlobalAdmin() || userHasRole(me, '326');
+  }
+
+  function uploadLargeMediaFile(file, { tempVoice = false, onProgress = null, onCancelRef = null } = {}) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      if (onCancelRef) onCancelRef.abort = () => { try { xhr.abort(); } catch {} };
+      const startedAt = Date.now();
+      xhr.open('POST', `${httpBase()}/api/upload-large`, true);
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.setRequestHeader('X-Server-Id', st.activeServerId || 'main');
+      xhr.setRequestHeader('X-Temp-Voice', tempVoice ? '1' : '0');
+      xhr.setRequestHeader('X-Original-Name', encodeURIComponent(file.name || 'file'));
+      if (st.uploadToken) xhr.setRequestHeader('X-Upload-Token', st.uploadToken);
+      xhr.upload.onprogress = (ev) => {
+        if (!onProgress || !ev.lengthComputable) return;
+        const pct = Math.min(100, Math.round((ev.loaded / Math.max(1, ev.total)) * 100));
+        const elapsedSec = Math.max(0.2, (Date.now() - startedAt) / 1000);
+        const speedBps = ev.loaded / elapsedSec;
+        onProgress({ loaded: ev.loaded, total: ev.total, pct, speedBps });
+      };
+      xhr.onload = () => {
+        if (xhr.status === 401) send({ type: 'auth:refresh_upload_token' });
+        let data = {};
+        try { data = JSON.parse(xhr.responseText || '{}'); } catch {}
+        if (xhr.status < 200 || xhr.status >= 300 || !data.ok || !data.url) {
+          reject(new Error(data.error || `Upload failed (HTTP ${xhr.status})`));
+          return;
+        }
+        resolve({
+          url: String(data.url).trim(),
+          name: String(data.name || file.name || 'file'),
+          size: Number(data.size || file.size || 0),
+          mime: String(data.mime || file.type || ''),
+          kind: data.kind || (file.type?.startsWith('video/') ? 'video' : file.type?.startsWith('image/') ? 'image' : file.type?.startsWith('audio/') ? 'audio' : 'file'),
+          expires_at: Number(data.expires_at) || 0,
+        });
+      };
+      xhr.onerror = () => reject(new Error('Upload server unreachable — check your connection.'));
+      xhr.onabort = () => reject(new Error('Upload cancelled.'));
+      xhr.send(file);
     });
-    if (res.status === 401) send({ type: 'auth:refresh_upload_token' });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data.ok || !data.url) {
-      throw new Error(data.error || `Upload failed (HTTP ${res.status})`);
-    }
-    return {
-      url: String(data.url).trim(),
-      name: String(data.name || file.name || 'file'),
-      size: Number(data.size || file.size || 0),
-      mime: String(data.mime || file.type || ''),
-      kind: data.kind || (file.type?.startsWith('video/') ? 'video' : file.type?.startsWith('image/') ? 'image' : file.type?.startsWith('audio/') ? 'audio' : 'file'),
-      expires_at: Number(data.expires_at) || 0,
-    };
   }
 
   async function uploadMediaBlob(kind, mime, dataBase64) {
@@ -1042,7 +1070,7 @@
       return `background:${esc(val)};`;
     }
     const url = resolveMediaUrl(val);
-    if (url) {
+    if (url && !/['"();\\]/.test(url)) {
       return `background-image:url('${esc(url)}');`;
     }
     const def = window.DLP_BANNER_FX?.getPreset(BANNER_PRESETS[0]);
@@ -1926,7 +1954,27 @@
   }
 
   function computeTreeTopologyKey() {
-    const ordered = [...st.channels].sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
+    const baseOrdered = [...st.channels].sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
+    const nonDivById = new Map(baseOrdered.filter((c) => c.kind !== 'divider').map((c) => [c.id, c]));
+    // Group sub-channels directly underneath their parent non-divider channel
+    const subChildren = new Map();
+    const ordered = [];
+    for (const c of baseOrdered) {
+      if (c.kind !== 'divider' && c.parent_id && nonDivById.has(c.parent_id)) {
+        if (!subChildren.has(c.parent_id)) subChildren.set(c.parent_id, []);
+        subChildren.get(c.parent_id).push(c);
+      }
+    }
+    const pushWithSubs = (c, depth = 0) => {
+      ordered.push({ ...c, _subDepth: depth });
+      if (depth < 3 && subChildren.has(c.id)) {
+        for (const sub of subChildren.get(c.id)) pushWithSubs(sub, depth + 1);
+      }
+    };
+    for (const c of baseOrdered) {
+      if (c.kind !== 'divider' && c.parent_id && nonDivById.has(c.parent_id)) continue;
+      pushWithSubs(c, 0);
+    }
     const canManage = Boolean(myPerms().manageChannels);
     const chMembers = new Map();
     for (const p of st.online.values()) {
@@ -2008,7 +2056,27 @@
     const tree = $('channel-tree');
     if (!tree) return;
 
-    const ordered = [...st.channels].sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
+    const baseOrdered = [...st.channels].sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
+    const nonDivById = new Map(baseOrdered.filter((c) => c.kind !== 'divider').map((c) => [c.id, c]));
+    // Group sub-channels directly underneath their parent non-divider channel
+    const subChildren = new Map();
+    const ordered = [];
+    for (const c of baseOrdered) {
+      if (c.kind !== 'divider' && c.parent_id && nonDivById.has(c.parent_id)) {
+        if (!subChildren.has(c.parent_id)) subChildren.set(c.parent_id, []);
+        subChildren.get(c.parent_id).push(c);
+      }
+    }
+    const pushWithSubs = (c, depth = 0) => {
+      ordered.push({ ...c, _subDepth: depth });
+      if (depth < 3 && subChildren.has(c.id)) {
+        for (const sub of subChildren.get(c.id)) pushWithSubs(sub, depth + 1);
+      }
+    };
+    for (const c of baseOrdered) {
+      if (c.kind !== 'divider' && c.parent_id && nonDivById.has(c.parent_id)) continue;
+      pushWithSubs(c, 0);
+    }
     const canManage = Boolean(myPerms().manageChannels);
     const canMoveUsers = Boolean(myPerms().moveUsers || myPerms().move || myPerms().owner || myPerms().admin);
     // Pre-group online users by channel_id once (O(C + U) instead of O(C * U))
@@ -2070,16 +2138,18 @@
       const chVecHtml = (!ch.is_temp && window.DLP_DIVIDERS)
         ? window.DLP_DIVIDERS.renderInner(ch.name, ch.divider_style, { count: members.length, max: ch.max_users || 0 })
         : '';
-      const chCls = ['ch', chVecHtml ? 'is-vec' : '', isJoined ? 'active' : '', isSelected ? 'selected' : '', members.length > 0 ? 'occupied' : '', ch.kind === 'info' ? 'muted-ch' : ''].filter(Boolean).join(' ');
+      const chCls = ['ch', chVecHtml ? 'is-vec' : '', isJoined ? 'active' : '', isSelected ? 'selected' : '', members.length > 0 ? 'occupied' : '', ch.kind === 'info' ? 'muted-ch' : '', ch._subDepth > 0 ? 'is-sub-ch' : ''].filter(Boolean).join(' ');
+      const subPadStyle = ch._subDepth > 0 ? ` style="margin-left:${Math.min(3, ch._subDepth) * 16}px;"` : '';
+      const subPrefix = ch._subDepth > 0 ? '<span class="muted-xs" style="opacity:.65;margin-right:3px;">└</span>' : '';
 
       if (ch.is_temp_generator) {
         html += `<div class="temp-gen-wrap"><button type="button" class="btn btn-sm w-full temp-gen-btn" data-temp-gen="${esc(ch.id)}">${UI_SVG.plus}<span>Create Temp Room</span></button></div>`;
         continue;
       }
 
-      html += `<div class="${chCls}" draggable="${canManage ? 'true' : 'false'}" data-ch-id="${esc(ch.id)}" data-kind="${esc(ch.kind)}">
+      html += `<div class="${chCls}"${subPadStyle} draggable="${canManage ? 'true' : 'false'}" data-ch-id="${esc(ch.id)}" data-kind="${esc(ch.kind)}">
         <span class="ch-left min-w-0">
-          <span style="display:inline-flex;align-items:center;gap:3px;opacity:0.78;flex-shrink:0;">${ic}</span>
+          ${subPrefix}<span style="display:inline-flex;align-items:center;gap:3px;opacity:0.78;flex-shrink:0;">${ic}</span>
           ${chVecHtml ? `<span class="ch-vec-wrap">${chVecHtml}</span>` : `<span class="ch-name truncate" dir="auto">${esc(ch.name)}</span>`}
           ${ch.is_temp_generator ? '<span class="ch-tag ch-tag-gen">+ CREATE</span>' : ''}
           ${ch.is_temp ? '<span class="ch-tag ch-tag-temp">TEMP</span>' : ''}
@@ -3623,6 +3693,9 @@
       }
       items.push({ label: 'Edit Banner Card', icon: UI_SVG.image, onClick: () => openChannelModal(chId, null, null, 'banner') });
       items.push({ label: 'Clone Channel', icon: UI_SVG.clone, onClick: () => send({ type: 'admin:channel_clone', id: chId }) });
+      if (ch.kind !== 'divider') {
+        items.push({ label: 'Create Sub-Channel', icon: UI_SVG.plus, onClick: () => openChannelModal(null, ch.kind === 'text' ? 'text' : 'voice', chId) });
+      }
       items.push({ label: 'Create Channel', icon: UI_SVG.plus, onClick: () => openChannelModal(null, 'voice') });
       if (!ch.is_default) {
         items.push({ label: 'Delete Channel', icon: UI_SVG.trash, danger: true, onClick: () => send({ type: 'admin:channel_delete', id: chId }) });
@@ -3632,7 +3705,27 @@
   }
 
   function dpChIdx(chId) {
-    const ordered = [...st.channels].sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
+    const baseOrdered = [...st.channels].sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
+    const nonDivById = new Map(baseOrdered.filter((c) => c.kind !== 'divider').map((c) => [c.id, c]));
+    // Group sub-channels directly underneath their parent non-divider channel
+    const subChildren = new Map();
+    const ordered = [];
+    for (const c of baseOrdered) {
+      if (c.kind !== 'divider' && c.parent_id && nonDivById.has(c.parent_id)) {
+        if (!subChildren.has(c.parent_id)) subChildren.set(c.parent_id, []);
+        subChildren.get(c.parent_id).push(c);
+      }
+    }
+    const pushWithSubs = (c, depth = 0) => {
+      ordered.push({ ...c, _subDepth: depth });
+      if (depth < 3 && subChildren.has(c.id)) {
+        for (const sub of subChildren.get(c.id)) pushWithSubs(sub, depth + 1);
+      }
+    };
+    for (const c of baseOrdered) {
+      if (c.kind !== 'divider' && c.parent_id && nonDivById.has(c.parent_id)) continue;
+      pushWithSubs(c, 0);
+    }
     let idx = 0;
     for (const c of ordered) {
       if (c.kind === 'divider' && c.divider_style !== 'thin' && !String(c.id || '').startsWith('sub-') && !c.parent_id) {
@@ -5351,7 +5444,6 @@
     if (/^bot-audio\/[a-z0-9_-]+\.(mp3|ogg|opus|m4a|wav|mp4|webm)$/i.test(s)) {
       return `${httpBase()}/${s}`;
     }
-    if (/^https?:\/\//i.test(s)) return s;
     return '';
   }
 
@@ -5897,7 +5989,12 @@
         return `<img class="${isSticker ? 'chat-sticker-img' : 'chat-att-img'}" src="${esc(url)}" alt="${esc(meta.name || (isSticker ? 'Sticker' : 'Attachment'))}" data-lb-url="${esc(url)}" data-cache-url="${esc(url)}" loading="lazy" />`;
       }
       if (meta.kind === 'video' && (!overCap || isCached)) {
-        return `<video class="chat-att-video" src="${esc(url)}" controls preload="metadata" data-cache-url="${esc(url)}"></video>`;
+        const dlHref = `${url}?download=1&name=${encodeURIComponent(meta.name || 'video')}`;
+        return `<div class="stack-xs"><video class="chat-att-video" src="${esc(url)}" controls preload="metadata" data-cache-url="${esc(url)}"></video><div class="row-between muted-xs"><span>${esc(meta.name)}${sizeStr ? ` · ${sizeStr}` : ''}${expNote}</span><a class="btn btn-xs" href="${esc(dlHref)}" download="${esc(meta.name)}">Download</a></div></div>`;
+      }
+      if (meta.kind === 'audio' && (!overCap || isCached)) {
+        const dlHref = `${url}?download=1&name=${encodeURIComponent(meta.name || 'audio')}`;
+        return `<div class="chat-att-card" data-att-card="${esc(url)}" style="flex-direction:column;align-items:stretch;gap:6px;"><div class="row-between"><div class="chat-att-card-name" title="${esc(meta.name)}">${esc(meta.name)}</div><span class="chat-att-card-sub">${sizeStr}${expNote}</span></div><audio src="${esc(url)}" controls preload="metadata" style="width:100%;height:32px;"></audio><div class="row-end"><a class="btn btn-xs" href="${esc(dlHref)}" download="${esc(meta.name)}">Download</a></div></div>`;
       }
       const typeLabel = meta.kind === 'image' ? 'Image' : meta.kind === 'video' ? 'Video' : meta.kind === 'audio' ? 'Audio' : 'File';
       return `<div class="chat-att-card" data-att-card="${esc(url)}">
@@ -7396,13 +7493,16 @@
   function getOrCreateRecoveryCode() {
     const uid = st.identity?.uid || 'local';
     const map = loadJsonStorage(REC_CODE_KEY, {});
-    if (map[uid]) return map[uid];
+    // Never persist plaintext recovery codes in localStorage; keep only in-memory for the current session.
+    if (st._sessionRecoveryCodes?.[uid]) return st._sessionRecoveryCodes[uid];
     const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
     const bytes = new Uint8Array(12);
     crypto.getRandomValues(bytes);
     const seg = (i) => [...bytes.slice(i, i + 4)].map((b) => chars[b % chars.length]).join('');
     const code = `DLP-REC-${seg(0)}-${seg(4)}-${seg(8)}`;
-    map[uid] = code;
+    st._sessionRecoveryCodes = st._sessionRecoveryCodes || {};
+    st._sessionRecoveryCodes[uid] = code;
+    map[uid] = { generated: true, at: Date.now() };
     saveJsonStorage(REC_CODE_KEY, map);
     send({ type: 'auth:register_recovery', recoveryCode: code });
     return code;
@@ -7628,8 +7728,10 @@
     const catSel = $('cm-cat');
     if (catSel) {
       const divs = st.channels.filter((c) => c.kind === 'divider');
+      const parents = st.channels.filter((c) => c.kind !== 'divider' && c.id !== editId && !c.is_temp);
       catSel.innerHTML = '<option value="">Top Level</option>' +
-        divs.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('');
+        (divs.length ? `<optgroup label="Categories">${divs.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('')}</optgroup>` : '') +
+        (parents.length ? `<optgroup label="Parent Channel (Sub-Channel)">${parents.map((p) => `<option value="${esc(p.id)}">↳ ${esc(p.name)}</option>`).join('')}</optgroup>` : '');
       catSel.value = ch?.parent_id || parentId || '';
     }
     const genChk = $('cm-temp-gen');
@@ -9653,7 +9755,11 @@
 
   function exportAuditCsv() {
     const rows = st.auditRows.length ? st.auditRows : st.auditLog;
-    const csvEsc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const csvEsc = (v) => {
+      let s = String(v ?? '');
+      if (/^[\t\r\n]*[=+\-@]/.test(s)) s = `'${s}`;
+      return `"${s.replace(/"/g, '""')}"`;
+    };
     const lines = ['timestamp,actor,action,target,details'];
     for (const a of rows) {
       lines.push([a.created_at || '', a.actor_name || '', a.action || '', a.target || '', a.details || ''].map(csvEsc).join(','));
@@ -9877,6 +9983,17 @@
       if (!st.wsBlocked) {
         const attempt = (st.wsRetryCount || 0) + 1;
         st.wsRetryCount = attempt;
+        // No-DNS / Iran intranet fallback: flip automatically between domain and direct VPS IP
+        const PRIMARY_WS = 'wss://deadlockpersian.com/voice/ws';
+        const FALLBACK_WS = 'ws://92.42.207.96:48100';
+        if (!IS_WEB && attempt >= 2) {
+          if (st.wsUrl === PRIMARY_WS) {
+            st.wsUrl = FALLBACK_WS;
+            toast('DNS unreachable — switched to direct VPS IP fallback.', 'info');
+          } else if (st.wsUrl === FALLBACK_WS && attempt % 4 === 0) {
+            st.wsUrl = PRIMARY_WS;
+          }
+        }
         const baseDelay = Math.min(30000, 1500 * Math.pow(1.6, Math.min(attempt, 8)));
         const jitter = Math.floor(Math.random() * 600);
         st.wsReconnectTimer = setTimeout(connectWs, baseDelay + jitter);
@@ -11188,6 +11305,11 @@
       e.currentTarget.classList.toggle('on', ssOpts.includeAudio);
     });
     $('btn-ss-go')?.addEventListener('click', async () => {
+      if (!canSelfShareScreen()) {
+        toast('You need the Share Screen role to share your screen.', 'err');
+        closeModal('ss-setup-modal');
+        return;
+      }
       if (!IS_WEB && !ssOpts.sourceId) {
         toast('Select a screen or window first.');
         return;
@@ -11574,6 +11696,10 @@
     }, async (file) => {
       const isImg = Boolean(file.type?.startsWith('image/'));
       const tempVoice = isVoiceChannel(st.activeChatTab);
+      if (!isImg && !canSelfSendFiles()) {
+        toast('VIP membership is required to send files, videos, or audio.', 'err');
+        return;
+      }
       if (isImg && file.size <= 4 * 1024 * 1024) {
         openImageEditor(file, {
           title: 'Attach Image to Chat',
@@ -11588,14 +11714,34 @@
         return;
       }
       const mb = (file.size / 1048576).toFixed(1);
-      toast(`Uploading ${file.name} (${mb} MB)…`);
+      const cancelRef = { abort: null };
+      let progBar = $('dlp-upload-progress-bar');
+      if (!progBar) {
+        progBar = document.createElement('div');
+        progBar.id = 'dlp-upload-progress-bar';
+        progBar.style.cssText = 'position:fixed;bottom:74px;right:20px;z-index:9999;background:var(--bg-2,#181b22);border:1px solid var(--border,#2a2f3a);border-radius:10px;padding:10px 14px;min-width:270px;box-shadow:0 8px 24px rgba(0,0,0,.45);';
+        document.body.appendChild(progBar);
+      }
+      progBar.innerHTML = `<div class="row-between" style="gap:8px;margin-bottom:6px;"><strong class="strong-xs truncate" style="max-width:185px;">${esc(file.name)}</strong><button type="button" class="btn btn-xs btn-danger" id="btn-cancel-upload">Cancel</button></div><div style="height:6px;border-radius:4px;background:rgba(255,255,255,.09);overflow:hidden;"><div id="dlp-up-fill" style="height:100%;width:0%;background:#38bdf8;transition:width 120ms linear;"></div></div><div id="dlp-up-meta" class="muted-xs mono-xs" style="margin-top:5px;">0% · 0 / ${mb} MB</div>`;
+      $('btn-cancel-upload')?.addEventListener('click', () => cancelRef.abort?.());
       try {
-        const meta = await uploadLargeMediaFile(file, { tempVoice });
+        const meta = await uploadLargeMediaFile(file, {
+          tempVoice,
+          onCancelRef: cancelRef,
+          onProgress: ({ loaded, total, pct, speedBps }) => {
+            const fill = $('dlp-up-fill');
+            const mEl = $('dlp-up-meta');
+            if (fill) fill.style.width = `${pct}%`;
+            if (mEl) mEl.textContent = `${pct}% · ${(loaded / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB · ${(speedBps / 1048576).toFixed(1)} MB/s`;
+          },
+        });
         st.pendingAttachments.push(meta);
         renderPendingAttachments();
         toast(`Attached ${meta.name} (${mb} MB).`);
       } catch (err) {
         toast(err?.message || 'Upload failed.', 'err');
+      } finally {
+        progBar?.remove();
       }
     });
     const composerIn = $('composer-in');
@@ -12472,18 +12618,41 @@
       showInlineAuthError('id-pw-err', '');
       send({ type: 'auth:set_password', new_password: newPw });
     });
-    $('btn-export-id')?.addEventListener('click', async () => {
-      try {
-        const data = IS_WEB ? exportWebIdentityBackup() : await invoke('export_voice_identity_cmd');
-        const blob = new Blob([data], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `dlp-identity-${(st.identity?.nickname || 'backup').replace(/[^a-z0-9_-]/gi, '')}.dlp-id`;
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-        toast('Exported .dlp-id backup.');
-      } catch (e) { toast(String(e)); }
+    $('btn-export-id')?.addEventListener('click', () => {
+      if (IS_WEB) {
+        try {
+          const data = exportWebIdentityBackup();
+          const blob = new Blob([data], { type: 'application/json' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `dlp-identity-${(st.identity?.nickname || 'backup').replace(/[^a-z0-9_-]/gi, '')}.dlp-id`;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          toast('Exported .dlp-id backup.');
+        } catch (e) { toast(String(e)); }
+        return;
+      }
+      showQuickDialog({
+        title: 'Encrypt Identity Backup',
+        confirmLabel: 'Export Encrypted Backup',
+        bodyHtml: '<div class="stack-xs"><div class="muted-sm">Enter a passphrase (at least 8 characters) to encrypt your Ed25519 private key before saving.</div><input id="qd-export-pass" type="password" class="field" placeholder="Backup passphrase (min 8 chars)" autocomplete="new-password" /></div>',
+        onConfirm: async () => {
+          const passphrase = String($('qd-export-pass')?.value || '').trim();
+          if (passphrase.length < 8) { toast('Passphrase must be at least 8 characters.', 'err'); return false; }
+          try {
+            const data = await invoke('export_voice_identity_cmd', { passphrase });
+            const blob = new Blob([data], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `dlp-identity-${(st.identity?.nickname || 'backup').replace(/[^a-z0-9_-]/gi, '')}.dlp-id`;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            toast('Exported encrypted .dlp-id backup.');
+          } catch (e) { toast(String(e), 'err'); }
+        },
+      });
     });
     bindFilePicker('btn-import-id', 'in-import-id', {
       title: 'Import Identity Backup',
@@ -12495,14 +12664,35 @@
         const payload = await file.text();
         if (IS_WEB) {
           st.identity = importWebIdentityBackup(payload);
-        } else {
-          st.identity = await invoke('import_voice_identity_cmd', { payload });
+          try { localStorage.setItem(ONBOARDED_KEY, '1'); } catch {}
+          if ($('my-uid-val')) $('my-uid-val').textContent = st.identity.uid;
+          toast('Identity imported. Reconnecting…');
+          connectWs();
+          return;
         }
-        try { localStorage.setItem(ONBOARDED_KEY, '1'); } catch {}
-        if ($('my-uid-val')) $('my-uid-val').textContent = st.identity.uid;
-        toast('Identity imported. Reconnecting…');
-        connectWs();
-      } catch (err) { toast(String(err)); }
+        let isEnc = false;
+        try { isEnc = JSON.parse(payload)?.format === 'DLPID-V3-ENC'; } catch {}
+        const doImport = async (passphrase) => {
+          st.identity = await invoke('import_voice_identity_cmd', { payload, passphrase: passphrase || null });
+          try { localStorage.setItem(ONBOARDED_KEY, '1'); } catch {}
+          if ($('my-uid-val')) $('my-uid-val').textContent = st.identity.uid;
+          toast('Identity imported. Reconnecting…');
+          connectWs();
+        };
+        if (isEnc) {
+          showQuickDialog({
+            title: 'Decrypt Identity Backup',
+            confirmLabel: 'Import',
+            bodyHtml: '<div class="stack-xs"><div class="muted-sm">Enter the passphrase used when exporting this backup.</div><input id="qd-import-pass" type="password" class="field" placeholder="Backup passphrase" autocomplete="current-password" /></div>',
+            onConfirm: async () => {
+              const pass = String($('qd-import-pass')?.value || '').trim();
+              try { await doImport(pass); } catch (err) { toast(String(err), 'err'); return false; }
+            },
+          });
+        } else {
+          await doImport(null);
+        }
+      } catch (err) { toast(String(err), 'err'); }
     });
     $('btn-new-account')?.addEventListener('click', () => {
       showQuickDialog({
@@ -12516,7 +12706,7 @@
             st.createRandomName = true;
             st.legacyAuthFailed = false;
             st.identity = IS_WEB
-              ? createWebIdentity('Player')
+              ? createWebIdentity('Player', { rotateKey: true })
               : await invoke('rotate_voice_identity_cmd');
             if ($('my-uid-val')) $('my-uid-val').textContent = st.identity.uid;
             closeModal('auth-modal');
@@ -12546,7 +12736,7 @@
         onConfirm: async () => {
           try {
             st.identity = IS_WEB
-              ? createWebIdentity(st.self?.nickname || st.identity?.nickname || 'Player')
+              ? createWebIdentity(st.self?.nickname || st.identity?.nickname || 'Player', { rotateKey: true })
               : await invoke('rotate_voice_identity_cmd');
             if ($('my-uid-val')) $('my-uid-val').textContent = st.identity.uid;
             toast('Rotated UID. Reconnecting…');

@@ -864,8 +864,11 @@ impl DeadworksManifest {
                     return Ok(());
                 }
             }
-            if let (Ok(sm), Ok(dm)) = (src.metadata(), dst.metadata()) {
-                if sm.len() > 0 && sm.len() == dm.len() {
+            if let (Some(src_sha), Some(dst_sha)) = (
+                crate::mod_cache::sha256_file_hex(src),
+                crate::mod_cache::sha256_file_hex(dst),
+            ) {
+                if src_sha.eq_ignore_ascii_case(&dst_sha) {
                     let norm_rel = rel_dst.to_ascii_lowercase();
                     if norm_rel.contains("bin/win64/managed/")
                         || norm_rel.ends_with("bin/win64/deadworks.exe")

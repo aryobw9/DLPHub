@@ -37,7 +37,7 @@ function stripDesktopOnlyBlocks(html) {
   let out = html;
   // Remove desktop-only <section>, <aside>, <div>, <button> elements cleanly by tag balance.
   out = out.replace(/<script\s+src="studio-game\.js"[^>]*><\/script>\s*/gi, '');
-  const desktopIds = ['pane-graphic', 'pane-latency', 'pane-lan', 'perf-drawer', 'srv-mgmt-modal', 'div-picker-modal', 'set-nav-gfx-wrap', 'set-nav-gfx-lbl', 'set-pane-advanced', 'revert-modal', 'game-path-modal', 'save-preset-modal', 'ss-kind-tabs', 'ss-src-grid', 'bulk-bar', 'ch-modal'];
+  const desktopIds = ['pane-graphic', 'pane-latency', 'pane-lan', 'perf-drawer', 'srv-mgmt-modal', 'div-picker-modal', 'set-nav-gfx-wrap', 'set-nav-gfx-lbl', 'set-pane-advanced', 'revert-modal', 'game-path-modal', 'save-preset-modal', 'match-dpi-modal', 'ss-kind-tabs', 'ss-src-grid', 'bulk-bar', 'ch-modal'];
   for (const id of desktopIds) {
     const startRe = new RegExp(`<(section|aside|div)\\b[^>]*\\bid="${id}"[^>]*>`, 'i');
     const match = startRe.exec(out);

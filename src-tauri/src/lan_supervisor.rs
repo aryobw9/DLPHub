@@ -174,7 +174,7 @@ pub fn get_local_ipv4_addresses() -> Vec<LocalIpInfo> {
         unsafe {
             let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
             let mut size: u32 = 16 * 1024;
-            let mut buf = vec![0u8; size as usize];
+            let mut buf = vec![0u64; (size as usize).div_ceil(8)];
             let mut rc = GetAdaptersAddresses(
                 AF_INET as u32,
                 flags,
@@ -184,7 +184,7 @@ pub fn get_local_ipv4_addresses() -> Vec<LocalIpInfo> {
             );
             if rc == 111 {
                 // ERROR_BUFFER_OVERFLOW
-                buf.resize(size as usize, 0);
+                buf.resize((size as usize).div_ceil(8), 0);
                 rc = GetAdaptersAddresses(
                     AF_INET as u32,
                     flags,
@@ -387,6 +387,8 @@ pub async fn start_dedicated_server(
         "-dedicated".into(),
         "-console".into(),
         "-condebug".into(),
+        "-con_enable".into(), "1".into(),
+        "-vconport".into(), "29000".into(),
         "-insecure".into(),
         "-allow_no_lobby_connect".into(),
     ];
@@ -1032,6 +1034,9 @@ fn get_all_lan_matches_dirs() -> Vec<PathBuf> {
 }
 
 pub fn send_server_command(command: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+
     let clean = command.trim();
     if clean.is_empty() {
         return Ok(());
@@ -1042,9 +1047,35 @@ pub fn send_server_command(command: &str) -> Result<(), String> {
     {
         return Err("Command contains disallowed shell characters".to_string());
     }
+    if clean.len() > 4096 {
+        return Err("Command too long".to_string());
+    }
+
+    // Build Source 2 VConsole2 CMND packet: "CMND" + version(u32 BE) + total_len(u16 BE) + handle(u16 BE) + cmd + '\0'
+    let total_len = 12usize + clean.len() + 1;
+    let mut pkt = Vec::with_capacity(total_len);
+    pkt.extend_from_slice(b"CMND");
+    pkt.extend_from_slice(&0x00D3_0000u32.to_be_bytes());
+    pkt.extend_from_slice(&(total_len as u16).to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(clean.as_bytes());
+    pkt.push(0);
+
+    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 29000));
+    let tcp_res = TcpStream::connect_timeout(&addr, Duration::from_millis(800)).and_then(|mut s| {
+        let _ = s.set_write_timeout(Some(Duration::from_millis(1000)));
+        s.write_all(&pkt)?;
+        s.flush()
+    });
+
+    // Also mirror to lan_matches/server_cmd.txt for DeadWorks plugin compatibility.
     for dir in get_all_lan_matches_dirs() {
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join("server_cmd.txt"), clean);
     }
-    Ok(())
+
+    match tcp_res {
+        Ok(()) => Ok(()),
+        Err(e) => Err(format!("VConsole2 (127.0.0.1:29000) unreachable: {e}")),
+    }
 }

@@ -296,12 +296,13 @@ function corsHeadersFor(req) {
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
     'X-Frame-Options': 'DENY',
+    'Content-Security-Policy': "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://deadlockpersian.com https://deadlockpersian.ir http://92.42.207.96:48100 http://92.42.207.96:48080; media-src 'self' data: blob: https://deadlockpersian.com https://deadlockpersian.ir http://92.42.207.96:48100 http://92.42.207.96:48080; connect-src 'self' https://deadlockpersian.com wss://deadlockpersian.com https://sfu.deadlockpersian.com wss://sfu.deadlockpersian.com http://92.42.207.96:48100 ws://92.42.207.96:48100 http://92.42.207.96:48080 ws: wss:; font-src 'self' data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   };
   if (origin && isOriginAllowed(origin, req)) {
     base['Access-Control-Allow-Origin'] = origin;
     base['Vary'] = 'Origin';
-    base['Access-Control-Allow-Headers'] = 'Content-Type, X-Upload-Token';
-    base['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
+    base['Access-Control-Allow-Headers'] = 'Content-Type, X-Upload-Token, X-Server-Id, X-Temp-Voice, X-Original-Name';
+    base['Access-Control-Allow-Methods'] = 'GET, POST, HEAD, OPTIONS';
   }
   return base;
 }
@@ -494,6 +495,12 @@ setInterval(() => {
   pruneRateMap(lfgRateMap, 120_000);
   pruneRateMap(uploadTokRateMap, 120_000);
   pruneRateMap(feedbackRateMap, 3_600_000);
+  pruneRateMap(rtcSignalRateMap, 30_000);
+  pruneRateMap(screenSignalRateMap, 30_000);
+  pruneRateMap(iceRefreshRateMap, 60_000);
+  pruneRateMap(whisperStartRateMap, 30_000);
+  pruneRateMap(screenStartRateMap, 30_000);
+  pruneRateMap(supportAlertRateMap, 30_000);
 }, 5 * 60_000).unref?.();
 
 function checkSlidingRateLimit(map, key, maxHits, windowMs) {
@@ -619,6 +626,7 @@ const UPLOAD_KIND_CAPS = {
   avatar: 2 * 1024 * 1024,
   banner: 3 * 1024 * 1024,
   chat: 4 * 1024 * 1024,
+  file: 16 * 1024 * 1024,
   channel_banner: 6 * 1024 * 1024,
   emoji: 256 * 1024,
   sticker: 512 * 1024,
@@ -725,6 +733,7 @@ async function enforceUploadsQuota(maxMb) {
     if (total <= maxBytes) break;
     try {
       await fs.promises.unlink(f.full);
+      store.deleteUploadMeta(f.name);
       total -= f.size;
     } catch {}
   }
@@ -829,7 +838,12 @@ function flushPresenceBroadcast() {
     const k = `${uid}\0${chId}`;
     let v = viewCache.get(k);
     if (v === undefined) {
-      v = store.evaluateChannelPerm(uid, chId, 'view') !== 'deny';
+      const srvId = store.getChannelServerId(chId);
+      if (srvId !== 'main' && !store.isGlobalAdmin(uid) && (!store.isServerMember(srvId, uid) || store.isServerBanned(srvId, uid))) {
+        v = false;
+      } else {
+        v = store.evaluateChannelPerm(uid, chId, 'view') !== 'deny';
+      }
       viewCache.set(k, v);
     }
     return v;
@@ -1546,11 +1560,9 @@ function requireBotAccess(client, serverId = null) {
     client.conn.sendJson({ type: 'error', error: 'Admin tools are desktop-only.', message: 'Admin tools are desktop-only.' });
     return false;
   }
-  const sid = serverId || getClientViewingServerId(client);
+  // Global bot engine is shared on main; restrict mutations/control to Global Admins
   if (store.isGlobalAdmin(client.uid)) return true;
-  const srv = store.getServer(sid);
-  if (srv?.bot_access_enabled && store.hasServerPerm(client.uid, sid, 'manage_bots')) return true;
-  client.conn.sendJson({ type: 'error', error: 'Bot access is not enabled for this server.', message: 'Bot access is not enabled for this server.' });
+  client.conn.sendJson({ type: 'error', error: 'Global admin permission required for bot controls.', message: 'Global admin permission required for bot controls.' });
   return false;
 }
 
@@ -1587,18 +1599,31 @@ function validateRolePermGrant(actor, perms) {
   return { ok: true };
 }
 
-function canAssignRoleDelta(actorUid, targetUid, nextRoleIds) {
+function canAssignRoleDelta(actorUid, targetUid, nextRoleIds, srvId = 'main') {
+  if (store.isGlobalAdmin(actorUid)) return true;
+  const sid = String(srvId || 'main');
   const actor = store.getUserPowerProfile(actorUid);
-  if (actor.owner) return true;
+  const actorIsOwner = sid === 'main' ? Boolean(actor.owner) : store.isServerOwner(actorUid, sid);
   const actorPow = Number(actor.power_level || 0);
-  const current = new Set(targetUid ? store.getUserRoles(targetUid) : []);
+  const serverRoles = store.listRoles(sid, { includeHiddenGlobal: false });
+  const roleById = new Map(serverRoles.map((r) => [r.id, r]));
+  const current = new Set((targetUid ? store.getUserRoles(targetUid) : []).filter((id) => roleById.has(id)));
   const next = new Set(nextRoleIds.map(String));
-  const roleById = new Map(store.listRoles().map((r) => [r.id, r]));
+  // Reject adding any role that does not belong to this server
+  for (const id of next) {
+    if (!current.has(id) && !roleById.has(id)) return false;
+  }
   for (const id of new Set([...current, ...next])) {
     if (current.has(id) === next.has(id)) continue;
     const role = roleById.get(id);
-    if (!role) continue;
-    if (id === '72' || role.permissions?.owner || Number(role.permissions?.power_level || 0) >= actorPow) {
+    if (!role) return false;
+    if (id === '72' || id === `${sid}_owner` || role.scope === 'global' || role.permissions?.owner) {
+      return false;
+    }
+    if (sid === 'main' && !actorIsOwner && Number(role.permissions?.power_level || 0) >= actorPow) {
+      return false;
+    }
+    if (sid !== 'main' && !actorIsOwner && role.permissions?.manage_roles) {
       return false;
     }
   }
@@ -1638,7 +1663,7 @@ function isAdminUser(uid) {
 }
 
 function broadcastAuditUpdate() {
-  broadcast({ type: 'audit:update', audit_log: store.listAudit(60) }, (c) => c.clientType === 'desktop' && isAdminUser(c.uid));
+  broadcast({ type: 'audit:update', audit_log: store.listAudit(60) }, (c) => c.clientType === 'desktop' && store.isGlobalAdmin(c.uid));
 }
 
 function requireDesktopAdmin(client, permKey) {
@@ -1984,16 +2009,42 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const ext = path.extname(full).toLowerCase();
+      const wantDownload = url.searchParams.get('download') === '1';
+      const rawDlName = String(url.searchParams.get('name') || '').trim();
+      const safeDlName = rawDlName
+        .replace(/[^a-zA-Z0-9._ -]/g, '_')
+        .replace(/^\.+/, '')
+        .slice(0, 100) || filename;
       const headers = {
         'Content-Type': MIME[ext] || 'application/octet-stream',
         'Content-Security-Policy': "default-src 'none'; sandbox",
         'X-Content-Type-Options': 'nosniff',
+        'Accept-Ranges': 'bytes',
         'Cache-Control': 'public, max-age=604800',
         ...corsHeadersFor(req),
       };
-      if (!INLINE_SAFE_EXTS.has(ext)) {
-        headers['Content-Disposition'] = `attachment; filename="${filename}"`;
+      if (wantDownload || !INLINE_SAFE_EXTS.has(ext)) {
+        headers['Content-Disposition'] = `attachment; filename="${safeDlName}"`;
       }
+      const rangeHdr = req.headers.range;
+      if (typeof rangeHdr === 'string' && /^bytes=\d*-\d*$/i.test(rangeHdr.trim()) && st.size > 0) {
+        const [startStr, endStr] = rangeHdr.trim().slice(6).split('-');
+        let start = startStr ? parseInt(startStr, 10) : Math.max(0, st.size - parseInt(endStr || '0', 10));
+        let end = endStr ? parseInt(endStr, 10) : (st.size - 1);
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= st.size || end < start) {
+          res.writeHead(416, { 'Content-Range': `bytes */${st.size}`, ...headers });
+          res.end();
+          return;
+        }
+        end = Math.min(end, st.size - 1);
+        headers['Content-Range'] = `bytes ${start}-${end}/${st.size}`;
+        headers['Content-Length'] = String(end - start + 1);
+        res.writeHead(206, headers);
+        if (req.method === 'HEAD') { res.end(); return; }
+        fs.createReadStream(full, { start, end }).pipe(res);
+        return;
+      }
+      headers['Content-Length'] = String(st.size);
       res.writeHead(200, headers);
       if (req.method === 'HEAD') {
         res.end();
@@ -2036,6 +2087,9 @@ const server = http.createServer(async (req, res) => {
       const tokenUid = verifyUploadToken(req.headers['x-upload-token']);
       if (!tokenUid) {
         return sendBodyJson(req, res, 401, { ok: false, error: 'Valid upload token required.' });
+      }
+      if (!store.hasUserRecord(tokenUid) || store.checkBan({ uid: tokenUid, ip })) {
+        return sendBodyJson(req, res, 403, { ok: false, error: 'Account is not authorized to upload.' });
       }
       if (!checkSlidingRateLimit(uploadRateMap, `u:${tokenUid}`, 12, 60_000) ||
           !checkSlidingRateLimit(uploadRateMap, `ip:${ip}`, 20, 60_000)) {
@@ -2118,6 +2172,13 @@ const server = http.createServer(async (req, res) => {
           if (detected.group !== 'image') {
             return sendBodyJson(req, res, 415, { ok: false, error: 'Only PNG, JPEG, WEBP, or GIF images are allowed.' });
           }
+        } else if (kind === 'file') {
+          const uUpload = store.getUser(tokenUid);
+          const uRoles = Array.isArray(uUpload?.roles) ? uUpload.roles.map(String) : [];
+          const canSendFiles = store.isGlobalAdmin(tokenUid) || Boolean(uUpload?.is_vip || uUpload?.is_vip_plus || uRoles.includes('320') || uRoles.includes('324'));
+          if (!canSendFiles) {
+            return sendBodyJson(req, res, 403, { ok: false, error: 'VIP membership is required to send files.' });
+          }
         } else {
           return sendBodyJson(req, res, 400, { ok: false, error: 'Unknown upload kind.' });
         }
@@ -2125,6 +2186,9 @@ const server = http.createServer(async (req, res) => {
         const targetServer = store.getServer(serverId);
         if (!targetServer) {
           return sendBodyJson(req, res, 404, { ok: false, error: 'Server not found.' });
+        }
+        if (serverId !== 'main' && !store.isGlobalAdmin(tokenUid) && (!store.isServerMember(serverId, tokenUid) || store.isServerBanned(serverId, tokenUid))) {
+          return sendBodyJson(req, res, 403, { ok: false, error: 'You are not a member of the target server.' });
         }
         const serverUsedBytes = store.getServerUploadUsageBytes(serverId);
         const serverQuotaBytes = Math.max(1, Number(targetServer.max_upload_mb || 50)) * 1024 * 1024;
@@ -2142,17 +2206,20 @@ const server = http.createServer(async (req, res) => {
           const leftMb = Math.max(0, (USER_UPLOAD_QUOTA_BYTES - userUsedBytes) / 1048576).toFixed(1);
           return sendBodyJson(req, res, 413, { ok: false, error: `Your 32 MB upload quota is full (${leftMb} MB left). Files over 32 MB use temporary 2h upload (up to 200 MB).` });
         }
+        const origFileName = String(parsed.name || parsed.originalName || '').replace(/[\r\n\t<>"]/g, '').trim().slice(0, 120);
         const filename = `${crypto.randomUUID()}.${detected.ext}`;
         const fullPath = path.join(UPLOADS_DIR, filename);
         await fs.promises.writeFile(fullPath, buf);
-        store.recordUploadMeta({ filename, owner_uid: tokenUid, size_bytes: buf.length, is_temp: isTempVoice ? 1 : 0, expires_at: expiresAt, bot_id: '', server_id: serverId });
+        store.recordUploadMeta({ filename, owner_uid: tokenUid, size_bytes: buf.length, is_temp: isTempVoice ? 1 : 0, expires_at: expiresAt, bot_id: '', server_id: serverId, original_name: origFileName || filename, mime_type: detected.mime });
         enforceUploadsQuota(store.getServerConfig().uploads_max_mb).catch(() => {});
         return sendBodyJson(req, res, 200, {
           ok: true,
           url: `./uploads/${filename}`,
           filename,
+          name: origFileName || filename,
           size: buf.length,
           mime: detected.mime,
+          kind: detected.group === 'image' ? 'image' : detected.group === 'av' ? 'video' : detected.group === 'audio' ? 'audio' : 'file',
           temporary: isTempVoice,
           expires_at: expiresAt,
           used_bytes: isTempVoice ? userUsedBytes : (userUsedBytes + buf.length),
@@ -2171,6 +2238,20 @@ const server = http.createServer(async (req, res) => {
       const tokenUid = verifyUploadToken(req.headers['x-upload-token']);
       if (!tokenUid) {
         return sendBodyJson(req, res, 401, { ok: false, error: 'Valid upload token required.' });
+      }
+      if (!store.hasUserRecord(tokenUid) || store.checkBan({ uid: tokenUid, ip })) {
+        return sendBodyJson(req, res, 403, { ok: false, error: 'Account is not authorized to upload.' });
+      }
+      const uLarge = store.getUser(tokenUid);
+      const uLargeRoles = Array.isArray(uLarge?.roles) ? uLarge.roles.map(String) : [];
+      const isVipUploader = store.isGlobalAdmin(tokenUid) || Boolean(uLarge?.is_vip || uLarge?.is_vip_plus || uLargeRoles.includes('320') || uLargeRoles.includes('324'));
+      const serverIdPre = String(req.headers['x-server-id'] || 'main').trim() || 'main';
+      const targetSrvPre = store.getServer(serverIdPre);
+      if (!targetSrvPre) {
+        return sendBodyJson(req, res, 404, { ok: false, error: 'Server not found.' });
+      }
+      if (serverIdPre !== 'main' && !store.isGlobalAdmin(tokenUid) && (!store.isServerMember(serverIdPre, tokenUid) || store.isServerBanned(serverIdPre, tokenUid))) {
+        return sendBodyJson(req, res, 403, { ok: false, error: 'You are not a member of the target server.' });
       }
       if (!checkSlidingRateLimit(uploadRateMap, `lg:${tokenUid}`, 4, 60_000) ||
           !checkSlidingRateLimit(uploadRateMap, `ip:${ip}`, 20, 60_000)) {
@@ -2226,13 +2307,22 @@ const server = http.createServer(async (req, res) => {
           try { fs.unlinkSync(tmpPath); } catch {}
           return sendBodyJson(req, res, 415, { ok: false, error: 'Unsupported file type.' });
         }
-        const serverId = String(req.headers['x-server-id'] || 'main').trim() || 'main';
-        const isTempVoice = String(req.headers['x-temp-voice'] || '1') !== '0';
+        if (detected.group !== 'image' && !isVipUploader) {
+          try { fs.unlinkSync(tmpPath); } catch {}
+          return sendBodyJson(req, res, 403, { ok: false, error: 'VIP membership is required to send files, videos, or audio.' });
+        }
+        const serverId = serverIdPre;
+        const srvQuotaBytes = Math.max(1, Number(targetSrvPre.max_upload_mb || 50)) * 1024 * 1024;
+        const srvUsedBytes = store.getServerUploadUsageBytes(serverId);
+        // /api/upload-large is strictly temporary (TTL-bounded) unless VIP and within server quota
+        const wantPermanent = String(req.headers['x-temp-voice'] || '1') === '0' && isVipUploader && written <= USER_UPLOAD_QUOTA_BYTES && (srvUsedBytes + written <= srvQuotaBytes);
+        const isTempVoice = !wantPermanent;
         const filename = `${crypto.randomUUID()}.${detected.ext}`;
         const finalPath = path.join(UPLOADS_DIR, filename);
         await fs.promises.rename(tmpPath, finalPath);
         const expiresAt = isTempVoice ? (Date.now() + TEMP_UPLOAD_TTL_MS) : 0;
-        store.recordUploadMeta({ filename, owner_uid: tokenUid, size_bytes: written, is_temp: isTempVoice ? 1 : 0, expires_at: expiresAt, bot_id: '', server_id: serverId });
+        store.recordUploadMeta({ filename, owner_uid: tokenUid, size_bytes: written, is_temp: isTempVoice ? 1 : 0, expires_at: expiresAt, bot_id: '', server_id: serverId, original_name: origName || filename, mime_type: detected.mime });
+        enforceUploadsQuota(store.getServerConfig().uploads_max_mb).catch(() => {});
         return sendBodyJson(req, res, 200, {
           ok: true,
           url: `./uploads/${filename}`,
@@ -2307,8 +2397,12 @@ function deriveAutoExpandTemplate(rawName) {
 }
 
 function compileAutoExpandRegex(tpl) {
-  const escRe = String(tpl || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`^${escRe.replace(/\\\{n\\\}/g, '(\\d+)')}$`, 'i');
+  const raw = String(tpl || '');
+  const idx = raw.indexOf('{n}');
+  if (idx === -1) return new RegExp(`^${raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+  const head = raw.slice(0, idx).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const tail = raw.slice(idx + 3).replace(/\{n\}/g, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^${head}(\\d{1,6})${tail}$`, 'i');
 }
 
 function reconcileAutoLobbies() {
@@ -2720,7 +2814,6 @@ function handleClientMessage(client, rawText) {
         client.conn.close(4029, 'Rate limited');
         return;
       }
-      store.pruneStalePasswordlessAccountsByIp(client.ip, new Set(clients.keys()), uid);
     }
     const res = store.upsertUserOnAuth({
       uid,
@@ -3052,6 +3145,12 @@ function handleClientMessage(client, rawText) {
       }
       const targetUid = String(msg.target_uid || msg.uid || '').trim();
       if (!targetUid) return;
+      const isGlobalActor = store.isGlobalAdmin(client.uid);
+      if (!isGlobalActor && (store.isGlobalAdmin(targetUid) || store.isServerOwner(targetUid, srvId))) {
+        client.conn.sendJson({ type: 'error', error: 'Cannot moderate a server owner or global admin.', message: 'Cannot moderate a server owner or global admin.' });
+        return;
+      }
+      if (!isGlobalActor && srvId === 'main' && !checkPowerHierarchy(client, targetUid, 'modify_power')) return;
       const patch = {};
       if (typeof msg.server_muted === 'boolean') patch.server_muted = msg.server_muted;
       if (typeof msg.server_deafened === 'boolean') patch.server_deafened = msg.server_deafened;
@@ -3839,8 +3938,22 @@ function handleClientMessage(client, rawText) {
     }
 
     case 'chat:delete': {
-      const perms = store.getUserPowerProfile(client.uid);
-      const canPurge = Boolean(perms.owner || perms.admin || perms.purgeChat || perms.kickBan);
+      const targetMsg = store.getMessageById(String(msg.message_id || ''));
+      if (!targetMsg || !canAccessChannelChat(client, targetMsg.channel_id)) {
+        client.conn.sendJson({ type: 'error', message: 'Message not found or access denied.' });
+        return;
+      }
+      const isOwn = targetMsg.sender_uid === client.uid;
+      let canPurge = false;
+      if (!isOwn && !String(targetMsg.channel_id).startsWith('dm:')) {
+        const msgSrvId = String(targetMsg.channel_id).startsWith('all:')
+          ? String(targetMsg.channel_id).slice(4)
+          : store.getChannelServerId(targetMsg.channel_id);
+        const perms = store.getUserPowerProfile(client.uid);
+        canPurge = store.isGlobalAdmin(client.uid)
+          || store.hasServerPerm(client.uid, msgSrvId, 'delete_messages')
+          || (msgSrvId === 'main' && Boolean(perms.owner || perms.admin || perms.purgeChat || perms.kickBan));
+      }
       const res = store.deleteMessage(String(msg.message_id || ''), client.uid, canPurge);
       if (!res.ok) {
         client.conn.sendJson({ type: 'error', message: res.error });
@@ -3867,8 +3980,12 @@ function handleClientMessage(client, rawText) {
         return;
       }
       if (!chId.startsWith('dm:')) {
+        const chSrvId = chId.startsWith('all:') ? chId.slice(4) : store.getChannelServerId(chId);
         const perms = store.getUserPowerProfile(client.uid);
-        if (!perms.owner && !perms.admin && !perms.pinMessages) {
+        const canPin = store.isGlobalAdmin(client.uid)
+          || store.hasServerPerm(client.uid, chSrvId, 'pin_messages')
+          || (chSrvId === 'main' && Boolean(perms.owner || perms.admin || perms.pinMessages));
+        if (!canPin) {
           client.conn.sendJson({ type: 'error', message: 'You need Pin Messages permission.' });
           return;
         }
@@ -4221,7 +4338,7 @@ function handleClientMessage(client, rawText) {
     case 'admin:channel_reorder': {
       const srvId = getClientViewingServerId(client);
       if (!requireServerPerm(client, 'manage_channels', srvId)) return;
-      store.reorderChannels(msg.order || []);
+      store.reorderChannels(msg.order || [], srvId);
       broadcastToServer(srvId, { type: 'channels:update', channels: store.listChannels(srvId) });
       return;
     }
@@ -4270,7 +4387,7 @@ function handleClientMessage(client, rawText) {
           client.conn.sendJson({ type: 'error', error: 'Role belongs to another server.', message: 'Role belongs to another server.' });
           return;
         }
-        if (roleId === '72' || targetRole.permissions?.owner || Number(targetRole.permissions?.power_level || 0) >= Number(actor.power_level || 0)) {
+        if (roleId === '72' || roleId === `${srvId}_owner` || targetRole.permissions?.owner || (srvId === 'main' && Number(targetRole.permissions?.power_level || 0) >= Number(actor.power_level || 0)) || (srvId !== 'main' && !store.isServerOwner(client.uid, srvId) && targetRole.permissions?.manage_roles)) {
           client.conn.sendJson({ type: 'error', message: 'Insufficient power to edit this role.' });
           return;
         }
@@ -4313,7 +4430,7 @@ function handleClientMessage(client, rawText) {
           client.conn.sendJson({ type: 'error', error: 'Role belongs to another server.', message: 'Role belongs to another server.' });
           return;
         }
-        if (targetRole.permissions?.owner || Number(targetRole.permissions?.power_level || 0) >= Number(actor.power_level || 0)) {
+        if (roleId === '72' || roleId === `${srvId}_owner` || targetRole.permissions?.owner || (srvId === 'main' && Number(targetRole.permissions?.power_level || 0) >= Number(actor.power_level || 0)) || (srvId !== 'main' && !store.isServerOwner(client.uid, srvId) && targetRole.permissions?.manage_roles)) {
           client.conn.sendJson({ type: 'error', message: 'Insufficient power to delete this role.' });
           return;
         }
@@ -4337,13 +4454,17 @@ function handleClientMessage(client, rawText) {
       if (!requireServerPerm(client, 'manage_roles', srvId)) return;
       const targetUid = String(msg.target_uid || '');
       const isGlobal = store.isGlobalAdmin(client.uid);
-      if (!isGlobal && !checkPowerHierarchy(client, targetUid, 'modify_power')) return;
-      const nextRoleIds = Array.isArray(msg.role_ids) ? msg.role_ids.map(String) : [];
-      if (!isGlobal && !canAssignRoleDelta(client.uid, targetUid, nextRoleIds)) {
-        client.conn.sendJson({ type: 'error', message: 'Cannot assign or remove Owner or a role with power >= your own.' });
+      if (!isGlobal && srvId === 'main' && !checkPowerHierarchy(client, targetUid, 'modify_power')) return;
+      if (!isGlobal && srvId !== 'main' && targetUid !== client.uid && (store.isGlobalAdmin(targetUid) || store.isServerOwner(targetUid, srvId))) {
+        client.conn.sendJson({ type: 'error', message: 'Cannot modify roles of a server owner or global admin.' });
         return;
       }
-      const res = store.validateAndSetRoles(targetUid, nextRoleIds, { actorIsGlobalAdmin: isGlobal });
+      const nextRoleIds = Array.isArray(msg.role_ids) ? msg.role_ids.map(String) : [];
+      if (!isGlobal && !canAssignRoleDelta(client.uid, targetUid, nextRoleIds, srvId)) {
+        client.conn.sendJson({ type: 'error', message: 'Cannot assign or remove Owner, global, cross-server, or higher-power roles.' });
+        return;
+      }
+      const res = store.validateAndSetRoles(targetUid, nextRoleIds, { actorIsGlobalAdmin: isGlobal, serverId: srvId });
       if (!res.ok) {
         client.conn.sendJson({ type: 'error', message: res.error });
         return;
@@ -4452,7 +4573,6 @@ function handleClientMessage(client, rawText) {
     }
 
     case 'admin:user_move': {
-      if (!requireDesktopAdmin(client, ['move', 'moveUsers'])) return;
       const uids = (Array.isArray(msg.target_uids) ? msg.target_uids : [msg.target_uid]).map(String);
       const chId = String(msg.channel_id || '');
       const destCh = store.getChannelById(chId);
@@ -4460,9 +4580,32 @@ function handleClientMessage(client, rawText) {
         client.conn.sendJson({ type: 'error', message: 'Destination voice channel not found.' });
         return;
       }
+      const destSrvId = String(destCh.server_id || 'main');
+      const isGlobal = store.isGlobalAdmin(client.uid);
+      if (!isGlobal && !requireServerPerm(client, 'move_members', destSrvId)) return;
+      const actorPerms = store.getUserPowerProfile(client.uid);
+      if (!isGlobal) {
+        if (destSrvId !== 'main' && (!store.isServerMember(destSrvId, client.uid) || store.isServerBanned(destSrvId, client.uid))) {
+          client.conn.sendJson({ type: 'error', message: 'You cannot move users into a server you do not belong to.' });
+          return;
+        }
+        if (store.evaluateChannelPerm(client.uid, chId, 'join') === 'deny') {
+          client.conn.sendJson({ type: 'error', message: 'You do not have permission to access that channel.' });
+          return;
+        }
+        if (destCh.is_locked && !actorPerms.joinLocked && !store.hasServerPerm(client.uid, destSrvId, 'join_locked')) {
+          client.conn.sendJson({ type: 'error', message: 'Cannot move into a locked channel without Join Locked permission.' });
+          return;
+        }
+        if (Number(destCh.needed_join_power || 0) > Number(actorPerms.join_power || 0)) {
+          client.conn.sendJson({ type: 'error', message: 'Insufficient join power for destination channel.' });
+          return;
+        }
+      }
       let moved = 0;
       for (const rawUid of uids) {
         if (rawUid.startsWith('bot:')) {
+          if (!isGlobal) continue;
           const bRes = botEngine?.moveBotByAdmin(rawUid, chId);
           if (bRes?.ok) {
             moved++;
@@ -4472,7 +4615,8 @@ function handleClientMessage(client, rawText) {
           }
           continue;
         }
-        if (!checkPowerHierarchy(client, rawUid, 'modify_power')) continue;
+        if (!isGlobal && destSrvId !== 'main' && (!store.isServerMember(destSrvId, rawUid) || store.isServerBanned(destSrvId, rawUid))) continue;
+        if (!isGlobal && !checkPowerHierarchy(client, rawUid, 'modify_power')) continue;
         const target = clients.get(rawUid);
         if (!target || target.channelId === chId) continue;
         if (moveHumanToChannel(target, chId, 'You were moved by an administrator.')) moved++;
@@ -4747,9 +4891,13 @@ function handleClientMessage(client, rawText) {
     }
 
     case 'admin:chat_purge': {
-      if (!requireDesktopAdmin(client, ['purgeChat', 'kickBan'])) return;
       const chId = String(msg.channel_id || '');
-      if (!chId) return;
+      if (!chId || chId.startsWith('dm:')) {
+        client.conn.sendJson({ type: 'error', message: 'Cannot purge private DM channels.' });
+        return;
+      }
+      const chSrvId = chId.startsWith('all:') ? chId.slice(4) : store.getChannelServerId(chId);
+      if (!store.isGlobalAdmin(client.uid) && !requireServerPerm(client, 'delete_messages', chSrvId)) return;
       const res = store.purgeMessages({
         channel_id: chId,
         count: msg.count,
@@ -4976,24 +5124,29 @@ function handleClientMessage(client, rawText) {
     }
 
     case 'admin:snapshot': {
-      if (!requireDesktopAdmin(client)) return;
+      const srvId = getClientViewingServerId(client);
+      const isGlobal = store.isGlobalAdmin(client.uid);
+      if (!isGlobal && !requireDesktopAdmin(client)) return;
+      const allowPrivate = isGlobal || canViewPrivateInfo(client.uid);
+      const rawBans = isGlobal ? store.listBans() : [];
+      const safeBans = allowPrivate ? rawBans : rawBans.map(({ target_ip, target_hwid, ...rest }) => rest);
       client.conn.sendJson({
         type: 'admin:snapshot',
         server_config: store.getServerConfig(),
-        users: store.listUsers({ includePrivate: canViewPrivateInfo(client.uid) }),
-        bans: store.listBans(),
-        audit_log: store.listAudit(80),
-        roles: store.listRoles(),
-        channels: store.listChannels(),
-        invites: store.listInvites(),
-        reports: store.listReports({ limit: 100 }),
-        scheduled: store.listScheduledAnnouncements(),
-        backups: store.listBackups(BACKUPS_DIR),
+        users: store.listUsers({ includePrivate: allowPrivate }).map((u) => filterHiddenRolesForViewer(u, isGlobal)),
+        bans: safeBans,
+        audit_log: isGlobal ? store.listAudit(80) : [],
+        roles: store.listRoles(srvId, { includeHiddenGlobal: isGlobal }),
+        channels: store.listChannels(srvId),
+        invites: (isGlobal || store.hasServerPerm(client.uid, srvId, 'manage_invites')) ? store.listInvites(srvId) : [],
+        reports: (isGlobal || store.hasServerPerm(client.uid, srvId, 'manage_reports')) ? store.listReports({ server_id: srvId, limit: 100 }) : [],
+        scheduled: isGlobal ? store.listScheduledAnnouncements() : [],
+        backups: isGlobal ? store.listBackups(BACKUPS_DIR) : [],
         soundboard: store.listSoundboardClips(),
         events: store.listEvents(),
         lfgPosts: store.listLfgPosts(),
-        bots: botEngine ? botEngine.listBots() : TS3_BOTS,
-        bot_config: botEngine ? botEngine.getConfig() : {},
+        bots: isGlobal && botEngine ? botEngine.listBots() : [],
+        bot_config: isGlobal && botEngine ? botEngine.getConfig() : {},
       });
       return;
     }
@@ -5128,6 +5281,10 @@ function handleClientMessage(client, rawText) {
       const u = store.getUser(client.uid);
       const roles = Array.isArray(u?.roles) ? u.roles.map(String) : [];
       const perms = u?.permissions || {};
+      if (!store.isGlobalAdmin(client.uid) && !roles.includes('326')) {
+        client.conn.sendJson({ type: 'error', message: 'You need the Share Screen role to share your screen.' });
+        return;
+      }
       const tierRank = (perms.owner || perms.admin || u?.is_vip_plus || roles.includes('324')) ? 2
         : (u?.is_vip || roles.includes('320')) ? 1 : 0;
       const maxW = tierRank >= 2 ? 1920 : tierRank >= 1 ? 1280 : 854;
@@ -5356,10 +5513,10 @@ function handleClientMessage(client, rawText) {
       const chId = String(msg.channelId || msg.channel_id || '');
       const pollId = String(msg.pollId || msg.poll_id || '');
       const optionIdx = Number(msg.optionIdx ?? msg.option_idx ?? 0);
-      if (!chId || !pollId) return;
+      if (!chId || !pollId || !canAccessChannelChat(client, chId)) return;
       const widget_state = store.voteChannelPoll(chId, pollId, client.uid, optionIdx);
       if (!widget_state) return;
-      broadcast({ type: 'banner:widget_state', channelId: chId, channel_id: chId, widget_state, widgetState: widget_state });
+      broadcastChannel(chId, { type: 'banner:widget_state', channelId: chId, channel_id: chId, widget_state, widgetState: widget_state });
       return;
     }
 
@@ -5367,10 +5524,10 @@ function handleClientMessage(client, rawText) {
       const chId = String(msg.channelId || msg.channel_id || '');
       const widgetId = String(msg.widgetId || msg.widget_id || '');
       const roleTag = String(msg.roleTag || msg.role_tag || '');
-      if (!chId || !widgetId) return;
+      if (!chId || !widgetId || !canAccessChannelChat(client, chId)) return;
       const widget_state = store.toggleBannerSignup(chId, widgetId, client.uid, roleTag);
       if (!widget_state) return;
-      broadcast({ type: 'banner:widget_state', channelId: chId, channel_id: chId, widget_state, widgetState: widget_state });
+      broadcastChannel(chId, { type: 'banner:widget_state', channelId: chId, channel_id: chId, widget_state, widgetState: widget_state });
       return;
     }
 
@@ -5405,7 +5562,8 @@ function handleClientMessage(client, rawText) {
       const srvId = getClientViewingServerId(client);
       const targetUid = String(msg.targetUid || msg.target_uid || '');
       const targetUser = targetUid ? store.getUser(targetUid) : null;
-      const msgObj = msg.messageId || msg.message_id ? store.getMessageById(msg.messageId || msg.message_id) : null;
+      const rawMsgObj = msg.messageId || msg.message_id ? store.getMessageById(msg.messageId || msg.message_id) : null;
+      const msgObj = rawMsgObj && canAccessChannelChat(client, rawMsgObj.channel_id) ? rawMsgObj : null;
       const res = store.createReport({
         server_id: srvId,
         reporter_uid: client.uid,
@@ -5503,7 +5661,8 @@ function handleClientMessage(client, rawText) {
       const updated = store.setWebsiteLinked(client.uid, false);
       if (updated) {
         client.websiteLinked = false;
-        broadcast({ type: 'user:updated', user: updated });
+        broadcast({ type: 'user:updated', user: updated }, (c) => store.isGlobalAdmin(c.uid));
+        broadcast({ type: 'user:updated', user: filterHiddenRolesForViewer(updated, false) }, (c) => !store.isGlobalAdmin(c.uid));
         client.conn.sendJson({ type: 'toast', message: 'DLP account disconnected.' });
       }
       return;
@@ -5910,7 +6069,8 @@ function handleClientMessage(client, rawText) {
         msg.id || msg.report_id,
         client.nickname,
         msg.resolution_note || msg.resolutionNote || '',
-        msg.status || 'resolved'
+        msg.status || 'resolved',
+        store.isGlobalAdmin(client.uid) ? null : srvId
       );
       if (rep) {
         store.logAudit(client.uid, client.nickname, 'REPORT_RESOLVE', `#${rep.id}`, `${rep.status} · ${rep.resolution_note}`);
@@ -5982,7 +6142,7 @@ function handleClientMessage(client, rawText) {
       const srvId = getClientViewingServerId(client);
       if (!requireServerPerm(client, 'manage_emojis', srvId)) return;
       const id = String(msg.id || '').trim();
-      if (!store.deleteCustomEmoji(id)) return;
+      if (!store.deleteCustomEmoji(id, store.isGlobalAdmin(client.uid) ? null : srvId)) return;
       store.logAudit(client.uid, client.nickname, 'EMOJI_DELETE', id, srvId);
       broadcastToServer(srvId, { type: 'server:emojis', server_id: srvId, emojis: store.listCustomEmojis(srvId) });
       return;
