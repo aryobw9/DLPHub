@@ -470,6 +470,11 @@
       this._sfuConnected = false;
       this._sfuRoomKey = '';
       this._sfuMicPub = null;
+      this._sfuMicPublishPromise = null;
+      this._sfuMicPublishRoom = null;
+      this._sfuLastOutPackets = null;
+      this._sfuZeroOutStreak = 0;
+      this._sfuLastRepublishAt = 0;
       this._sfuScreenPubs = [];
       this._sfuWatching = new Set();
       this._sfuRemoteScreenStreams = new Map();
@@ -1098,16 +1103,31 @@
       return peer;
     }
 
-    async _publishSfuMicTrack() {
-      if (this._sfuMicPublishPromise) return this._sfuMicPublishPromise;
-      this._sfuMicPublishPromise = (async () => {
-        if (!this.sfuRoom || !this._sfuConnected) return;
+    async _publishSfuMicTrack(forceRepublish = false) {
+      const room = this.sfuRoom;
+      if (!room || !this._sfuConnected) return;
+      // Only deduplicate if the in-flight publish is for THIS exact LiveKit room instance.
+      if (this._sfuMicPublishPromise && this._sfuMicPublishRoom === room) {
+        return this._sfuMicPublishPromise;
+      }
+      const withTimeout = (p, ms) => Promise.race([
+        p,
+        new Promise((_, reject) => setTimeout(() => reject(new Error(`SFU publish timeout (${ms}ms)`)), ms)),
+      ]);
+      this._sfuMicPublishRoom = room;
+      const pubPromise = (async () => {
+        if (this.sfuRoom !== room || !this._sfuConnected) return;
         const lk = this._sfuLib();
         const micTrack = this.processedStream?.getAudioTracks?.()[0];
         if (!lk || !micTrack || micTrack.readyState !== 'live') return;
-        // Skip if this exact live mic track is already published
+        if (!micTrack.enabled) micTrack.enabled = true;
+        // Skip if this exact live mic track is already published and unmuted
         const curTrack = this._sfuMicPub?.track?.mediaStreamTrack;
-        if (curTrack && curTrack.id === micTrack.id && curTrack.readyState === 'live' && this.sfuRoom.localParticipant?.audioTrackPublications?.size > 0) {
+        const localAudioCount = room.localParticipant?.audioTrackPublications?.size || 0;
+        if (!forceRepublish && curTrack && curTrack.id === micTrack.id && curTrack.readyState === 'live' && localAudioCount > 0) {
+          if (this._sfuMicPub.isMuted && !this._isMicLocked() && typeof this._sfuMicPub.unmute === 'function') {
+            try { await withTimeout(this._sfuMicPub.unmute(), 4000); } catch {}
+          }
           return;
         }
         const isMusic = Boolean(this.topologyInfo?.is_music);
@@ -1116,26 +1136,44 @@
           : (Number(this.topologyInfo?.recommended_bitrate_bps) || this.settings.bitrateBps || 48000);
         try {
           if (this._sfuMicPub?.track) {
-            await this.sfuRoom.localParticipant.unpublishTrack(this._sfuMicPub.track, false);
-            this._sfuMicPub = null;
+            await withTimeout(room.localParticipant.unpublishTrack(this._sfuMicPub.track, false), 4000);
+            if (this.sfuRoom === room) this._sfuMicPub = null;
           }
-        } catch {}
+        } catch {
+          if (this.sfuRoom === room) this._sfuMicPub = null;
+        }
+        if (this.sfuRoom !== room || !this._sfuConnected) return;
         try {
-          this._sfuMicPub = await this.sfuRoom.localParticipant.publishTrack(micTrack, {
-            name: 'mic',
-            source: lk.Track.Source.Microphone,
-            dtx: !isMusic,
-            red: !isMusic,
-            audioBitrate: bitrate,
-          });
+          const pub = await withTimeout(
+            room.localParticipant.publishTrack(micTrack, {
+              name: 'mic',
+              source: lk.Track.Source.Microphone,
+              dtx: !isMusic,
+              red: !isMusic,
+              audioBitrate: bitrate,
+            }),
+            8000
+          );
+          if (this.sfuRoom === room) {
+            this._sfuMicPub = pub;
+            this._sfuZeroOutStreak = 0;
+            this._sfuLastOutPackets = null;
+            if (pub?.isMuted && !this._isMicLocked() && typeof pub.unmute === 'function') {
+              try { await withTimeout(pub.unmute(), 4000); } catch {}
+            }
+          }
         } catch (err) {
-          this._sfuMicPub = null;
+          if (this.sfuRoom === room) this._sfuMicPub = null;
           console.warn('[VoiceEngine] SFU mic publish failed:', err);
         }
       })().finally(() => {
-        this._sfuMicPublishPromise = null;
+        if (this._sfuMicPublishPromise === pubPromise) {
+          this._sfuMicPublishPromise = null;
+          this._sfuMicPublishRoom = null;
+        }
       });
-      return this._sfuMicPublishPromise;
+      this._sfuMicPublishPromise = pubPromise;
+      return pubPromise;
     }
 
     async _publishSfuScreenTracks() {
@@ -1442,6 +1480,10 @@
         this._sfuReconnectTimer = null;
       }
       this._sfuMicPub = null;
+      this._sfuMicPublishPromise = null;
+      this._sfuMicPublishRoom = null;
+      this._sfuLastOutPackets = null;
+      this._sfuZeroOutStreak = 0;
       this._sfuScreenPubs = [];
       this._sfuConnected = false;
       this._sfuRoomKey = '';
@@ -1899,6 +1941,10 @@
     async _acquireMic() {
       return this._runMicLocked(async () => {
         if (!navigator.mediaDevices?.getUserMedia) return null;
+        // Tear down any previous mic graph (e.g. from Begin Test) so we never leak duplicate WASAPI handles.
+        if (this.rawMicStream || this.destNode) {
+          this._teardownMic();
+        }
         const ctx = await this._ensureAudioCtx();
         if (!ctx) return null;
 
@@ -2534,12 +2580,40 @@
             }
           }
           if (this.isSfuActive() && this.sfuRoom) {
-            // Watchdog: ensure local mic track is actually published (recovers transient publish errors & unmutes)
+            // Watchdog: ensure local mic track is actually published, enabled, unmuted, and sending packets.
             const micTrack = this.processedStream?.getAudioTracks?.()[0];
+            if (micTrack && !micTrack.enabled) micTrack.enabled = true;
             const pubTrack = this._sfuMicPub?.track?.mediaStreamTrack;
             const localAudioCount = this.sfuRoom.localParticipant?.audioTrackPublications?.size || 0;
-            if (micTrack && micTrack.readyState === 'live' && !this._isMicLocked() && (!pubTrack || pubTrack.id !== micTrack.id || pubTrack.readyState !== 'live' || localAudioCount === 0)) {
-              this._publishSfuMicTrack();
+            if (micTrack && micTrack.readyState === 'live' && !this._isMicLocked()) {
+              if (!pubTrack || pubTrack.id !== micTrack.id || pubTrack.readyState !== 'live' || localAudioCount === 0 || this._sfuMicPub?.isMuted) {
+                this._publishSfuMicTrack();
+              } else if (this.speaking && !this.muted && !this.whispering) {
+                const pubPc = this.sfuRoom.engine?.pcManager?.publisher?.pc;
+                if (pubPc && typeof pubPc.getStats === 'function') {
+                  pubPc.getStats().then((stats) => {
+                    if (!this.inVoice || !this.isSfuActive() || !this.speaking) return;
+                    let outPkts = 0;
+                    stats.forEach((r) => {
+                      if (r.type === 'outbound-rtp' && r.kind === 'audio') {
+                        outPkts += Number(r.packetsSent || 0);
+                      }
+                    });
+                    if (this._sfuLastOutPackets !== null && outPkts <= this._sfuLastOutPackets) {
+                      this._sfuZeroOutStreak += 1;
+                      if (this._sfuZeroOutStreak >= 2 && Date.now() - this._sfuLastRepublishAt >= 15000) {
+                        this._sfuZeroOutStreak = 0;
+                        this._sfuLastRepublishAt = Date.now();
+                        console.warn('[VoiceEngine] SFU publisher sending 0 audio packets while speaking — republishing mic track');
+                        this._publishSfuMicTrack(true);
+                      }
+                    } else {
+                      this._sfuZeroOutStreak = 0;
+                    }
+                    this._sfuLastOutPackets = outPkts;
+                  }).catch(() => {});
+                }
+              }
             }
             const lk = this._sfuLib();
             if (lk && this.sfuRoom.remoteParticipants) {

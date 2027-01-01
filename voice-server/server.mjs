@@ -126,6 +126,7 @@ const ALLOWLISTED_WEB_ASSETS = new Set([
   'ed25519.js',
   'voice-engine.js',
   'draw-engine.js',
+  'ui-motion.js',
   'studio-voice.js',
   'dsp-worklet.js',
   'rnnoise-worklet.js',
@@ -139,6 +140,7 @@ const ALLOWLISTED_WEB_ASSETS = new Set([
 ]);
 const ALLOWED_FONT_ASSET_RE = /^fonts\/[A-Za-z0-9._[\]-]+\.woff2$/;
 const ALLOWED_BANNER_ART_RE = /^assets\/banners\/[a-z0-9-]+\.webp$/;
+const ALLOWED_WINTER_ART_RE = /^assets\/winter\/[a-z0-9-]+\.webp$/;
 
 function isInsideDir(baseDir, targetPath) {
   const base = path.resolve(baseDir);
@@ -1637,8 +1639,8 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ ok: false, error: 'Invalid URL encoding' }));
       return;
     }
-    if (ALLOWLISTED_WEB_ASSETS.has(relPath) || ALLOWED_FONT_ASSET_RE.test(relPath) || ALLOWED_BANNER_ART_RE.test(relPath)) {
-      const cc = relPath.startsWith('fonts/') || relPath.startsWith('assets/banners/') ? 'public, max-age=31536000, immutable' : (relPath.endsWith('.wasm') || relPath.endsWith('.gz') || relPath.endsWith('.json') ? 'public, max-age=86400' : 'no-cache');
+    if (ALLOWLISTED_WEB_ASSETS.has(relPath) || ALLOWED_FONT_ASSET_RE.test(relPath) || ALLOWED_BANNER_ART_RE.test(relPath) || ALLOWED_WINTER_ART_RE.test(relPath)) {
+      const cc = relPath.startsWith('fonts/') || relPath.startsWith('assets/banners/') || relPath.startsWith('assets/winter/') ? 'public, max-age=31536000, immutable' : (relPath.endsWith('.wasm') || relPath.endsWith('.gz') || relPath.endsWith('.json') ? 'public, max-age=86400' : 'no-cache');
       if (serveStaticFile(req, res, WEB_ASSETS_DIR, relPath, cc)) return;
     }
 
