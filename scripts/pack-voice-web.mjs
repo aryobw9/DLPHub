@@ -21,6 +21,8 @@ const ALLOWLIST_FILES = [
   'ui-motion.js',
   'studio-voice.js',
   'dsp-worklet.js',
+  'loopback-worklet.js',
+  'vad-gate-worklet.js',
   'rnnoise-worklet.js',
   'vendor/rnnoise.wasm',
   'deepfilter-worklet.js',

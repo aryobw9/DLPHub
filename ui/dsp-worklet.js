@@ -14,7 +14,9 @@ class DlpSpectralNsProcessor extends AudioWorkletProcessor {
     this.nsStrength = 0.7;
     this.typingAttenuation = true;
     this.typingStrength = 0.85;
+    this.postNeuralMode = false;
     this.telemetry = false;
+    this.vadOnly = false;
 
     const sr = (typeof sampleRate === 'number' && Number.isFinite(sampleRate) && sampleRate >= 8000)
       ? sampleRate
@@ -51,6 +53,7 @@ class DlpSpectralNsProcessor extends AudioWorkletProcessor {
     this.nsAtk = 1.0 - Math.exp(-1.0 / (sr * 0.0015));        // ~1.5 ms open
     this.nsRelOther = 1.0 - Math.exp(-1.0 / (sr * 0.018));    // ~18 ms close (Bands 0/1/3)
     this.nsRelSpeech = 1.0 - Math.exp(-1.0 / (sr * 0.028));   // ~28 ms close (Band 2 formants)
+    this.bypassAlpha = 1.0 - Math.exp(-1.0 / (sr * 0.015));   // ~15 ms smooth bypass crossfade
 
     // 2-stage click suppressor ultra-fast attack (~0.25 ms) / smooth release (~14 ms)
     this.clickAtk = 1.0 - Math.exp(-1.0 / (sr * 0.00025));
@@ -66,7 +69,8 @@ class DlpSpectralNsProcessor extends AudioWorkletProcessor {
     this.buf3 = new Float32Array(128);
 
     // Adaptive minimum-statistics noise floor (linear RMS per band)
-    this.noiseFloor = new Float64Array([0.004, 0.006, 0.006, 0.004]);
+    // Lower initial floor prevents attenuating quiet mics on immediate speech after joining
+    this.noiseFloor = new Float64Array([0.001, 0.0012, 0.0012, 0.001]);
     this.bandGain = new Float64Array([1.0, 1.0, 1.0, 1.0]);
     this.targetGain = new Float64Array([1.0, 1.0, 1.0, 1.0]);
     this.bandRms = new Float64Array(4);
@@ -87,16 +91,18 @@ class DlpSpectralNsProcessor extends AudioWorkletProcessor {
     this.transientActiveNow = false;
     this.transientLatch = false;
 
-    // Telemetry throttle (~36 frames ~= 10 Hz @ 48 kHz / 128 samples)
+    // Telemetry throttle (~36 frames ~= 10 Hz, vadOnly ~24 frames ~= 15 Hz @ 48 kHz / 128 samples)
     this.telemetryInterval = Math.max(10, Math.round(0.096 / frameDur));
+    this.vadInterval = Math.max(8, Math.round(0.064 / frameDur));
     this.frameCount = 0;
     this.lastReductionDb = 0.0;
     this.statsMsg = {
       type: 'dsp_stats',
-      noiseFloorDb: -48.0,
+      noiseFloorDb: -58.0,
       reductionDb: 0.0,
       transientActive: false,
       speechProb: 0.0,
+      vadProb: 0.0,
     };
 
     this.port.onmessage = (event) => {
@@ -124,8 +130,14 @@ class DlpSpectralNsProcessor extends AudioWorkletProcessor {
       if (typeof data.typingStrength === 'number' && Number.isFinite(data.typingStrength)) {
         this.typingStrength = Math.max(0.0, Math.min(1.0, data.typingStrength));
       }
+      if (typeof data.postNeuralMode === 'boolean') {
+        this.postNeuralMode = data.postNeuralMode;
+      }
       if (typeof data.telemetry === 'boolean') {
         this.telemetry = data.telemetry;
+      }
+      if (typeof data.vadOnly === 'boolean') {
+        this.vadOnly = data.vadOnly;
       }
     };
   }
@@ -148,7 +160,7 @@ class DlpSpectralNsProcessor extends AudioWorkletProcessor {
 
     const nsOn = this.nsEnabled && this.nsStrength > 0.0001;
     const clickOn = this.typingAttenuation && this.typingStrength > 0.0001;
-    const needTelemetry = this.telemetry;
+    const needTelemetry = this.telemetry || this.vadOnly;
 
     // Smooth bypass crossfade when both processors are disabled (prevents step clicks)
     const activeWant = (nsOn || clickOn) ? 1.0 : 0.0;
@@ -237,13 +249,15 @@ class DlpSpectralNsProcessor extends AudioWorkletProcessor {
       if (absB3 > b3Peak) b3Peak = absB3;
     }
 
-    this.lp3200a = Number.isFinite(l3a) ? l3a : 0.0;
-    this.lp3200b = Number.isFinite(l3b) ? l3b : 0.0;
-    this.lp450a = Number.isFinite(l4a) ? l4a : 0.0;
-    this.lp450b = Number.isFinite(l4b) ? l4b : 0.0;
-    this.lp120a = Number.isFinite(l1a) ? l1a : 0.0;
-    this.lp120b = Number.isFinite(l1b) ? l1b : 0.0;
-    this.prevSample = Number.isFinite(prev) ? prev : 0.0;
+    // Flush denormals to zero on all 6 IIR filter states to avoid subnormal CPU spikes
+    const flush = (v) => (!Number.isFinite(v) || Math.abs(v) < 1e-15) ? 0.0 : v;
+    this.lp3200a = flush(l3a);
+    this.lp3200b = flush(l3b);
+    this.lp450a = flush(l4a);
+    this.lp450b = flush(l4b);
+    this.lp120a = flush(l1a);
+    this.lp120b = flush(l1b);
+    this.prevSample = flush(prev);
 
     const invN = 1.0 / count;
     const frameRms = Math.sqrt(sumSqAll * invN);
@@ -265,12 +279,15 @@ class DlpSpectralNsProcessor extends AudioWorkletProcessor {
     const voiceBase = this.trailingVoiceRms + 0.002;
     const slewRatio = maxSlew / (frameRms + 0.0015);
     const b3Crest = b3Peak / (rms3 + 0.001);
-    const b3Spike = rms3 / (voiceBase * 0.85 + nf[3] * 1.6);
+    // In postNeuralMode (chained after RNNoise/DeepFilterNet3), clamp the effective Band-3
+    // noise floor so ultra-low denoised floors do not trigger sibilant (s/t/k) false positives.
+    const nf3Eff = this.postNeuralMode ? Math.max(nf[3], 0.003) : nf[3];
+    const b3Spike = rms3 / (voiceBase * 0.85 + nf3Eff * 1.6);
     const b0Thump = rms0 / (voiceBase * 1.1 + nf[0] * 2.0);
     const formantHarmonic = rms2 / (nf[2] + 0.0005);
 
     const isSharpImpulse =
-      frameRms > nf[3] * 1.7 &&
+      frameRms > nf3Eff * 1.7 &&
       this.impulseFrames < 5 && (
         // High-frequency mechanical switch click (works even mid-sentence)
         (slewRatio > 1.75 && b3Crest > 2.55 && b3Spike > 1.02) ||
@@ -340,7 +357,7 @@ class DlpSpectralNsProcessor extends AudioWorkletProcessor {
       } else if (allowFloorRise && (r < f * 3.0 || sustainedNoise)) {
         f = Math.min(0.15, f * riseKeep + r * riseRate);
       }
-      nf[b] = Number.isFinite(f) ? Math.max(0.00025, f) : 0.004;
+      nf[b] = Number.isFinite(f) ? Math.max(0.00025, f) : 0.001;
     }
 
     // -------------------------------------------------------------------------
@@ -427,7 +444,7 @@ class DlpSpectralNsProcessor extends AudioWorkletProcessor {
     const cCoeff = cTarget > cEnv ? this.clickAtk : this.clickRel;
 
     let bMix = this.bypassMix;
-    const bStep = (activeWant - bMix) / count;
+    const bAlpha = this.bypassAlpha;
     for (let i = 0; i < count; i++) {
       g0 += (t0 > g0 ? atk : relO) * (t0 - g0);
       g1 += (t1 > g1 ? atk : relO) * (t1 - g1);
@@ -445,13 +462,15 @@ class DlpSpectralNsProcessor extends AudioWorkletProcessor {
                 + b2Arr[i] * g2 * cgBB
                 + b3Arr[i] * g3 * cg3;
 
-      bMix += bStep;
+      // Exponential ~15 ms smoothing prevents audible step clicks on bypass toggle
+      bMix += bAlpha * (activeWant - bMix);
       const dry = Number.isFinite(inCh[i]) ? inCh[i] : 0.0;
       let y = wet * bMix + dry * (1.0 - bMix);
       if (!Number.isFinite(y)) y = 0.0;
       out0[i] = y;
     }
-    this.bypassMix = activeWant;
+    if (Math.abs(activeWant - bMix) < 1e-5) bMix = activeWant;
+    this.bypassMix = Number.isFinite(bMix) ? bMix : activeWant;
 
     this.bandGain[0] = Number.isFinite(g0) ? g0 : 1.0;
     this.bandGain[1] = Number.isFinite(g1) ? g1 : 1.0;
@@ -485,16 +504,20 @@ class DlpSpectralNsProcessor extends AudioWorkletProcessor {
       }
 
       this.frameCount += 1;
-      if (this.frameCount >= this.telemetryInterval) {
+      const emitInterval = this.vadOnly ? this.vadInterval : this.telemetryInterval;
+      if (this.frameCount >= emitInterval) {
         this.frameCount = 0;
-        const avgNf = Math.max(0.0001, (nf[0] + nf[1] + nf[2] + nf[3]) * 0.25);
-        const nfDb = Math.max(-80.0, Math.min(0.0, 20.0 * Math.log10(avgNf)));
-
+        const sp = Math.round(this.spp * 100) / 100;
         const msg = this.statsMsg;
-        msg.noiseFloorDb = Math.round(nfDb * 10) / 10;
-        msg.reductionDb = Math.round(this.lastReductionDb * 10) / 10;
-        msg.transientActive = this.transientLatch || this.clickEnv > 0.25;
-        msg.speechProb = Math.round(this.spp * 100) / 100;
+        if (this.telemetry) {
+          const avgNf = Math.max(0.0001, (nf[0] + nf[1] + nf[2] + nf[3]) * 0.25);
+          const nfDb = Math.max(-80.0, Math.min(0.0, 20.0 * Math.log10(avgNf)));
+          msg.noiseFloorDb = Math.round(nfDb * 10) / 10;
+          msg.reductionDb = Math.round(this.lastReductionDb * 10) / 10;
+          msg.transientActive = this.transientLatch || this.clickEnv > 0.25;
+        }
+        msg.speechProb = sp;
+        msg.vadProb = sp;
         this.transientLatch = false;
 
         this.port.postMessage(msg);

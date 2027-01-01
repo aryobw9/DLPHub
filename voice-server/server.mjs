@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { attachWebSocket } from './ws-frame.mjs';
+import { attachWebSocket, encodeFrame } from './ws-frame.mjs';
 import { createVoiceDb } from './db.mjs';
 import { createBotEngine } from './bot-engine.mjs';
 import { RANK_TIER_TO_SGID, TS3_BOTS, HIDDEN_GLOBAL_ROLE_IDS, GLOBAL_ROLE_IDS, SERVER_ROLE_ALLOWED_PERMS } from './lib/ts3-catalog.mjs';
@@ -71,9 +71,76 @@ const shedController = createShedController({
 });
 let sfuShedActive = false;
 const shedChannels = new Set(); // rooms gradually moved to P2P during overload; cleared on <=1 user, 5+ users, or 3+ screen share
+const soloSfuTimers = new Map(); // channelId -> timer keeping last solo user on SFU for 20s grace period
+const SOLO_SFU_GRACE_MS = 20_000;
 let lastShedWaveAt = 0;
+let shuttingDown = false;
+const LK_DEFAULT_TTL_SEC = 600;
 
-export function mintLiveKitToken({ userId, displayName, roomId, canPublish = true, ttlSec = 1800 }) {
+function lkHttpBaseUrl() {
+  return SFU_URL.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://').replace(/\/+$/, '');
+}
+
+function mintLiveKitAdminJwt(room) {
+  const now = Math.floor(Date.now() / 1000);
+  const b64u = (v) => Buffer.from(JSON.stringify(v)).toString('base64url');
+  const header = b64u({ alg: 'HS256', typ: 'JWT' });
+  const payload = b64u({ iss: LK_API_KEY, nbf: now - 5, exp: now + 60, video: { room, roomAdmin: true } });
+  const sig = crypto.createHmac('sha256', LK_API_SECRET).update(`${header}.${payload}`).digest('base64url');
+  return `${header}.${payload}.${sig}`;
+}
+
+async function lkRoomServiceCall(method, body, { retries = 2 } = {}) {
+  if (!SFU_ENABLED) return false;
+  const url = `${lkHttpBaseUrl()}/twirp/livekit.RoomService/${method}`;
+  const room = String(body?.room || '');
+  const payloadStr = JSON.stringify(body);
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), 3000);
+    t.unref?.();
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${mintLiveKitAdminJwt(room)}`,
+        },
+        body: payloadStr,
+        signal: ac.signal,
+      });
+      clearTimeout(t);
+      if (res.ok) return true;
+      // Do not retry 4xx (e.g. participant already left / 404).
+      if (res.status >= 400 && res.status < 500) {
+        if (res.status !== 404) {
+          console.warn(`[LiveKit ${method}] HTTP ${res.status} room=${room} id=${body?.identity || ''}`);
+        }
+        return false;
+      }
+      if (attempt === retries) {
+        console.warn(`[LiveKit ${method}] HTTP ${res.status} after ${retries + 1} attempts room=${room} id=${body?.identity || ''}`);
+        return false;
+      }
+    } catch (err) {
+      clearTimeout(t);
+      if (attempt === retries) {
+        console.warn(`[LiveKit ${method}] failed after ${retries + 1} attempts room=${room} id=${body?.identity || ''}: ${err?.message || err}`);
+        return false;
+      }
+    }
+    await new Promise((r) => { const wt = setTimeout(r, 150 * (attempt + 1)); wt.unref?.(); });
+  }
+  return false;
+}
+
+function removeLiveKitParticipant(channelId, uid) {
+  if (!SFU_ENABLED || !channelId || !uid) return;
+  const room = `ch_${String(channelId)}`;
+  lkRoomServiceCall('RemoveParticipant', { room, identity: String(uid) }, { retries: 2 });
+}
+
+export function mintLiveKitToken({ userId, displayName, roomId, canPublish = true, canSubscribe = true, ttlSec = LK_DEFAULT_TTL_SEC }) {
   if (!SFU_ENABLED) return null;
   const now = Math.floor(Date.now() / 1000);
   const b64u = (v) => Buffer.from(JSON.stringify(v)).toString('base64url');
@@ -87,8 +154,8 @@ export function mintLiveKitToken({ userId, displayName, roomId, canPublish = tru
     video: {
       room: String(roomId),
       roomJoin: true,
-      canPublish,
-      canSubscribe: true,
+      canPublish: Boolean(canPublish),
+      canSubscribe: Boolean(canSubscribe),
       canPublishData: false,
     },
   });
@@ -98,23 +165,23 @@ export function mintLiveKitToken({ userId, displayName, roomId, canPublish = tru
 
 function syncLiveKitParticipantPublish(target) {
   if (!SFU_ENABLED || !target?.channelId || target.roomTopology !== 'sfu') return;
-  const lkHttpBase = SFU_URL.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://').replace(/\/+$/, '');
-  const now = Math.floor(Date.now() / 1000);
-  const b64u = (v) => Buffer.from(JSON.stringify(v)).toString('base64url');
-  const header = b64u({ alg: 'HS256', typ: 'JWT' });
   const room = `ch_${String(target.channelId)}`;
-  const payload = b64u({ iss: LK_API_KEY, nbf: now - 5, exp: now + 60, video: { room, roomAdmin: true } });
-  const sig = crypto.createHmac('sha256', LK_API_SECRET).update(`${header}.${payload}`).digest('base64url');
   const canPublish = canClientPublishInChannel(target, target.channelId);
-  const ac = new AbortController();
-  const t = setTimeout(() => ac.abort(), 3000);
-  t.unref?.();
-  fetch(`${lkHttpBase}/twirp/livekit.RoomService/UpdateParticipant`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${header}.${payload}.${sig}` },
-    body: JSON.stringify({ room, identity: String(target.uid), permission: { canPublish, canSubscribe: true, canPublishData: false } }),
-    signal: ac.signal,
-  }).catch(() => {}).finally(() => clearTimeout(t));
+  const canSubscribe = !target.serverDeafened;
+  lkRoomServiceCall('UpdateParticipant', {
+    room,
+    identity: String(target.uid),
+    permission: { canPublish, canSubscribe, canPublishData: false },
+  }, { retries: 2 });
+}
+
+function syncLiveKitForVoiceUsers(filterFn = null) {
+  if (!SFU_ENABLED) return;
+  for (const c of clients.values()) {
+    if (!c.channelId || c.roomTopology !== 'sfu') continue;
+    if (filterFn && !filterFn(c)) continue;
+    syncLiveKitParticipantPublish(c);
+  }
 }
 const UID_RE = /^[A-Za-z0-9+/=_-]{12,64}$/;
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
@@ -129,6 +196,8 @@ const ALLOWLISTED_WEB_ASSETS = new Set([
   'ui-motion.js',
   'studio-voice.js',
   'dsp-worklet.js',
+  'loopback-worklet.js',
+  'vad-gate-worklet.js',
   'rnnoise-worklet.js',
   'vendor/rnnoise.wasm',
   'deepfilter-worklet.js',
@@ -294,6 +363,11 @@ const voiceJoinRateMap = new Map();
 const voiceStateRateMap = new Map();
 const presenceRateMap = new Map();
 const sfuRefreshRateMap = new Map();
+const rtcSignalRateMap = new Map();
+const screenSignalRateMap = new Map();
+const iceRefreshRateMap = new Map();
+const whisperStartRateMap = new Map();
+const screenStartRateMap = new Map();
 const ssReactRateMap = new Map();
 const ssDrawRateMap = new Map();
 const profileRateMap = new Map();
@@ -737,12 +811,18 @@ function getCachedPowerProfile(clientOrUid) {
 }
 
 let _presenceTimer = null;
+function encodeJsonFrame(obj) {
+  return encodeFrame(0x01, Buffer.from(JSON.stringify(obj), 'utf8'));
+}
+
 function flushPresenceBroadcast() {
   if (_presenceTimer) {
     clearTimeout(_presenceTimer);
     _presenceTimer = null;
   }
+  if (shuttingDown) return;
   const full = presenceSnapshot();
+  const fullFrame = encodeJsonFrame({ type: 'presence:update', online: full });
   const viewCache = new Map();
   const canView = (uid, chId) => {
     if (!chId || chId === 'all' || chId === '9') return true;
@@ -762,10 +842,12 @@ function flushPresenceBroadcast() {
         break;
       }
     }
-    const online = needsFilter
-      ? full.map((item) => (item.channel_id && !canView(c.uid, item.channel_id) ? { ...item, channel_id: null } : item))
-      : full;
-    c.conn.sendJson({ type: 'presence:update', online });
+    if (!needsFilter) {
+      c.conn.sendEncoded(fullFrame);
+    } else {
+      const online = full.map((item) => (item.channel_id && !canView(c.uid, item.channel_id) ? { ...item, channel_id: null } : item));
+      c.conn.sendJson({ type: 'presence:update', online });
+    }
   };
   for (const c of clients.values()) sendTo(c);
   for (const set of extraSessions.values()) {
@@ -774,6 +856,7 @@ function flushPresenceBroadcast() {
 }
 
 function broadcastPresenceSoon() {
+  if (shuttingDown) return;
   if (_presenceTimer) return;
   _presenceTimer = setTimeout(() => {
     _presenceTimer = null;
@@ -783,16 +866,18 @@ function broadcastPresenceSoon() {
 }
 
 function broadcast(msg, filterFn) {
+  if (shuttingDown) return;
   if (msg && msg.type === 'presence:update' && !filterFn) {
     broadcastPresenceSoon();
     return;
   }
+  const frameBuf = encodeJsonFrame(msg);
   for (const c of clients.values()) {
-    if (!filterFn || filterFn(c)) c.conn.sendJson(msg);
+    if (!filterFn || filterFn(c)) c.conn.sendEncoded(frameBuf);
   }
   for (const set of extraSessions.values()) {
     for (const c of set) {
-      if (!filterFn || filterFn(c)) c.conn.sendJson(msg);
+      if (!filterFn || filterFn(c)) c.conn.sendEncoded(frameBuf);
     }
   }
 }
@@ -866,6 +951,7 @@ function presenceSnapshot(viewerUid = '') {
       channel_id: visChannel,
       muted: enforcedMuted,
       deafened: enforcedDeafened,
+      has_mic: c.hasMic !== false,
       afk: c.afk,
       speaking: enforcedMuted ? false : c.speaking,
       client_type: c.clientType,
@@ -897,6 +983,7 @@ function presenceSnapshot(viewerUid = '') {
       channel_id: null,
       muted: false,
       deafened: false,
+      has_mic: true,
       afk: sUid === 'test_seed_08' || sUid === 'test_seed_17',
       speaking: false,
       client_type: 'desktop',
@@ -942,12 +1029,15 @@ function serializeStreams(viewerUid = '') {
   return out;
 }
 
-function broadcastScreenState() {
+function broadcastScreenState(channelId = null) {
+  const filterCh = channelId ? String(channelId) : null;
   for (const c of clients.values()) {
+    if (filterCh && String(c.channelId || '') !== filterCh) continue;
     c.conn.sendJson({ type: 'screen:state', streams: serializeStreams(c.uid) });
   }
   for (const set of extraSessions.values()) {
     for (const c of set) {
+      if (filterCh && String(c.channelId || '') !== filterCh) continue;
       c.conn.sendJson({ type: 'screen:state', streams: serializeStreams(c.uid) });
     }
   }
@@ -966,35 +1056,202 @@ function stopScreenShare(uid, { reason = 'stopped', broadcastState = true } = {}
   }
   stream.watchers.clear();
   if (broadcastState) {
-    broadcastScreenState();
-    if (chId) broadcastRoomTopology(chId);
+    broadcastScreenState(chId);
+    if (chId) {
+      const remaining = [...clients.values()].filter((c) => c.channelId === chId);
+      reconcileShedState(chId, remaining.length, channelHasScreenShare(chId));
+      broadcastRoomTopology(chId);
+    }
   }
   return true;
 }
 
 function removeWatcherFromAllStreams(watcherUid) {
-  let changed = false;
+  const touchedChannels = new Set();
   for (const stream of activeStreams.values()) {
     if (stream.watchers.delete(watcherUid)) {
-      changed = true;
+      touchedChannels.add(stream.channelId);
       const streamer = clients.get(stream.uid);
       if (streamer) {
         streamer.conn.sendJson({ type: 'screen:watcher_left', watcher_uid: watcherUid });
       }
     }
   }
-  if (changed) broadcastScreenState();
+  for (const chId of touchedChannels) broadcastScreenState(chId);
+}
+
+function flushClientTelemetry(client) {
+  if (!client) return;
+  const p = client._pendingPing;
+  const t = client._pendingTelemetry;
+  if (!p && !t) return;
+  client._pendingPing = null;
+  client._pendingTelemetry = null;
+  try {
+    if (t && t.voiceSessionId) {
+      store.updateVoiceSessionTelemetry(t.voiceSessionId, t.payload);
+    }
+    if (p && p.userSessionId) {
+      store.updateUserSessionPing(p.userSessionId, p.payload);
+    }
+  } catch {}
+}
+
+function flushAllPendingTelemetry() {
+  const batch = [];
+  const collect = (c) => {
+    if (c._pendingPing || c._pendingTelemetry) {
+      batch.push({ ping: c._pendingPing, telemetry: c._pendingTelemetry });
+      c._pendingPing = null;
+      c._pendingTelemetry = null;
+    }
+  };
+  for (const c of clients.values()) collect(c);
+  for (const set of extraSessions.values()) {
+    for (const c of set) collect(c);
+  }
+  if (!batch.length) return;
+  try {
+    store.db.exec('BEGIN');
+    for (const item of batch) {
+      if (item.telemetry && item.telemetry.voiceSessionId) {
+        store.updateVoiceSessionTelemetry(item.telemetry.voiceSessionId, item.telemetry.payload);
+      }
+      if (item.ping && item.ping.userSessionId) {
+        store.updateUserSessionPing(item.ping.userSessionId, item.ping.payload);
+      }
+    }
+    store.db.exec('COMMIT');
+  } catch {
+    try { store.db.exec('ROLLBACK'); } catch {}
+  }
+}
+
+function syncEffectiveVoiceMod(client, serverId = null) {
+  if (!client?.uid) return { changed: false };
+  const prevMuted = Boolean(client.serverMuted);
+  const prevDeaf = Boolean(client.serverDeafened);
+  const prevTimeout = Number(client.timeoutUntil || 0);
+  const now = Date.now();
+  const prevTimeoutActive = prevTimeout > now;
+
+  const globalUser = store.getUser(client.uid);
+  if (globalUser) {
+    client.websiteLinked = Boolean(globalUser.website_linked);
+  }
+  const member = (serverId && typeof store.getServerMember === 'function')
+    ? store.getServerMember(serverId, client.uid)
+    : null;
+
+  const nextMuted = Boolean(globalUser?.server_muted || member?.server_muted);
+  const nextDeaf = Boolean(globalUser?.server_deafened || member?.server_deafened);
+  const nextTimeout = Math.max(Number(globalUser?.timeout_until || 0), Number(member?.timeout_until || 0));
+
+  client.serverMuted = nextMuted;
+  client.serverDeafened = nextDeaf;
+  client.timeoutUntil = nextTimeout;
+  const nextTimeoutActive = nextTimeout > now;
+
+  if (nextDeaf) {
+    client.deafened = true;
+    client.muted = true;
+    client.speaking = false;
+  } else if (nextMuted || nextTimeoutActive) {
+    client.muted = true;
+    client.speaking = false;
+  }
+  if (nextMuted || nextDeaf || nextTimeoutActive) {
+    clearWhisperTargets(client);
+  }
+
+  const changed = (
+    prevMuted !== nextMuted ||
+    prevDeaf !== nextDeaf ||
+    prevTimeout !== nextTimeout ||
+    prevTimeoutActive !== nextTimeoutActive
+  );
+  return {
+    changed,
+    serverMuted: nextMuted,
+    serverDeafened: nextDeaf,
+    timeoutUntil: nextTimeout,
+    prevTimeoutActive,
+    nextTimeoutActive,
+  };
+}
+
+function cancelSoloSfuTimer(channelId) {
+  const key = String(channelId || '');
+  const timer = soloSfuTimers.get(key);
+  if (timer) {
+    clearTimeout(timer);
+    soloSfuTimers.delete(key);
+  }
+}
+
+function reconcileShedState(channelId, memberCount, hasShare = false) {
+  if (!channelId) return;
+  const mustUseSfuForShare = hasShare && memberCount >= SFU_SCREEN_THRESHOLD;
+  if (memberCount <= 1 || memberCount >= 5 || mustUseSfuForShare) {
+    shedChannels.delete(channelId);
+  } else if (sfuShedActive && memberCount >= 2 && memberCount <= 4 && !mustUseSfuForShare) {
+    shedChannels.add(channelId);
+  }
+}
+
+function enterVoiceChannel(client, chId, opts = {}) {
+  if (!client || !chId) return false;
+  const targetChId = String(chId);
+  const chServerId = opts.serverId || getChannelServerId(targetChId);
+  cancelSoloSfuTimer(targetChId);
+
+  handleVoiceLeave(client, true, {
+    skipReconcile: true,
+    skipPresence: true,
+    disconnectReason: opts.leaveReason,
+  });
+
+  client.channelId = targetChId;
+  client.voiceServerId = chServerId;
+  client.speaking = false;
+  if (opts.afk) client.afk = true;
+
+  const mod = syncEffectiveVoiceMod(client, chServerId);
+  if (mod.changed) {
+    client.conn.sendJson({
+      type: 'voice:mod_enforced',
+      server_muted: mod.serverMuted,
+      server_deafened: mod.serverDeafened,
+      timeout_until: mod.timeoutUntil,
+      by_name: opts.modByName || 'Server',
+    });
+  }
+
+  const peers = [...clients.values()].filter((c) => c.channelId === targetChId && c.uid !== client.uid);
+  const members = [client, ...peers];
+  reconcileShedState(targetChId, members.length, channelHasScreenShare(targetChId));
+  const useSfu = computeRoomTopology(members.length, targetChId, members).topology === 'sfu';
+  try {
+    client.voiceSessionId = store.openVoiceSession({
+      uid: client.uid,
+      server_id: chServerId,
+      channel_id: targetChId,
+      transport: useSfu ? 'sfu' : 'p2p',
+    });
+  } catch {}
+
+  sendVoiceJoinAndTopology(client, targetChId, peers);
+  if (opts.toastMsg) client.conn.sendJson({ type: 'toast', message: opts.toastMsg });
+  if (opts.autoAfkPayload) client.conn.sendJson(opts.autoAfkPayload);
+  if (!opts.skipPresence) broadcastPresenceSoon();
+  botEngine?.onUserVoiceChanged(client.uid, targetChId);
+  if (!opts.skipReconcile) reconcileAutoLobbies();
+  return true;
 }
 
 function moveHumanToChannel(target, chId, toastMsg = '') {
   if (!target || target.channelId === chId) return false;
-  handleVoiceLeave(target, true);
-  target.channelId = chId;
-  const peers = [...clients.values()].filter((c) => c.channelId === chId && c.uid !== target.uid);
-  sendVoiceJoinAndTopology(target, chId, peers);
-  if (toastMsg) target.conn.sendJson({ type: 'toast', message: toastMsg });
-  botEngine?.onUserVoiceChanged(target.uid, chId);
-  return true;
+  return enterVoiceChannel(target, chId, { toastMsg, leaveReason: 'server_switch' });
 }
 
 function clearWhisperTargets(client) {
@@ -1049,8 +1306,12 @@ function runSfuShedWave(limit = 2) {
   const picked = shedController.pickRoomsToShed(candidates, limit);
   if (!picked.length) return 0;
   for (const chId of picked) {
+    const prevSfuMembers = (roomMap.get(chId) || []).filter((m) => m.roomTopology === 'sfu');
     shedChannels.add(chId);
     broadcastRoomTopology(chId);
+    for (const m of prevSfuMembers) {
+      if (m.roomTopology !== 'sfu') removeLiveKitParticipant(chId, m.uid);
+    }
   }
   console.log(`[SFU shed] Shed ${picked.length} room(s) to P2P: ${picked.join(', ')} (${shedController.getState().reason})`);
   return picked.length;
@@ -1089,17 +1350,20 @@ function topologyForClient(baseTopology, client, channelId) {
   return {
     ...baseTopology,
     sfu_room: sfuRoom,
+    ttl_sec: LK_DEFAULT_TTL_SEC,
     sfu_token: mintLiveKitToken({
       userId: client.uid,
       displayName: client.nickname,
       roomId: sfuRoom,
       canPublish: canClientPublishInChannel(client, channelId),
+      canSubscribe: !client.serverDeafened,
+      ttlSec: LK_DEFAULT_TTL_SEC,
     }),
   };
 }
 
 function computeRoomTopology(memberCount, channelId = null, members = null) {
-  const ch = channelId ? store.listChannels().find((c) => c.id === channelId) : null;
+  const ch = channelId ? store.getChannelById(channelId) : null;
   const isMusic = Boolean(ch && /music/i.test(String(ch.name || '')));
   const defaultBps = Number(store.getServerConfig().default_bitrate_bps) || 48000;
   const baseBitrate = Number(ch?.bitrate || (isMusic ? 96000 : defaultBps)) || defaultBps;
@@ -1109,21 +1373,13 @@ function computeRoomTopology(memberCount, channelId = null, members = null) {
   const allSfuCapable = roomMembers.length >= 2 && roomMembers.every((m) => Boolean(m.sfuCapable));
   const hasShare = channelHasScreenShare(channelId);
   const mustUseSfuForShare = hasShare && memberCount >= SFU_SCREEN_THRESHOLD;
+  // Prevent a single sfu_capable:false client from downgrading a large (5+) or screen-sharing room to mesh.
+  const protectSfuRoom = memberCount >= 5 || hasShare;
 
-  // Clear shed lock once room empties/solos, grows to 5+, or starts a 3+ screen share.
-  if (channelId && (memberCount <= 1 || memberCount >= 5 || mustUseSfuForShare)) {
-    shedChannels.delete(channelId);
-  }
-
-  // Normal load: Full SFU for all rooms >= 2 (IP privacy + Opus RED).
-  // Under real sustained overload (or if already gradually shed): keep <= 4 rooms
-  // without a 3+ screen share on P2P mesh to avoid flapping & protect VPS headroom.
+  // Pure function: read shedChannels without mutating it (reconcileShedState owns mutations).
   const isShedRoom = Boolean(channelId && shedChannels.has(channelId));
   const stayOnMeshDueToLoad = (isShedRoom || sfuShedActive) && memberCount <= 4 && !mustUseSfuForShare;
-  if (channelId && sfuShedActive && memberCount >= 2 && memberCount <= 4 && !mustUseSfuForShare) {
-    shedChannels.add(channelId);
-  }
-  const wantSfu = SFU_ENABLED && allSfuCapable && !stayOnMeshDueToLoad;
+  const wantSfu = SFU_ENABLED && (allSfuCapable || protectSfuRoom) && !stayOnMeshDueToLoad;
   return {
     topology: wantSfu ? 'sfu' : 'mesh',
     peer_count: memberCount,
@@ -1145,8 +1401,8 @@ function sendVoiceJoinAndTopology(joiningClient, channelId, peers) {
   const members = [joiningClient, ...peers];
   const baseTopology = computeRoomTopology(members.length, channelId, members);
   const allPeerUids = members.map((m) => m.uid);
-  const chServerId = getChannelServerId(channelId);
-  const chRow = store.listChannels(chServerId).find((c) => c.id === channelId);
+  const chRow = store.getChannelById(channelId);
+  const chServerId = chRow?.server_id || 'main';
   const srvRow = store.getServer(chServerId);
   joiningClient.conn.sendJson({
     type: 'voice:joined',
@@ -1213,8 +1469,8 @@ function getClientViewingServerId(client) {
 function getChannelServerId(chId) {
   const id = String(chId || '').trim();
   if (!id) return 'main';
-  const row = store.db.prepare('SELECT server_id FROM channels WHERE id = ?').get(id);
-  return row?.server_id ? String(row.server_id) : 'main';
+  const ch = store.getChannelById(id);
+  return ch?.server_id ? String(ch.server_id) : 'main';
 }
 
 function broadcastToServer(serverId, msg, filterFn) {
@@ -1479,8 +1735,8 @@ function parseDmChannel(channelId) {
 function isVoiceChannelId(channelId) {
   const chId = String(channelId || '');
   if (!chId || chId === 'all' || chId.startsWith('all:') || chId === '9' || chId.startsWith('dm:')) return false;
-  const row = store.db.prepare('SELECT kind FROM channels WHERE id = ?').get(chId);
-  return Boolean(row && row.kind === 'voice');
+  const ch = store.getChannelById(chId);
+  return Boolean(ch && ch.kind === 'voice');
 }
 
 function canAccessChannelChat(client, channelId) {
@@ -1762,7 +2018,7 @@ const server = http.createServer(async (req, res) => {
       if (!inv) {
         return sendBodyJson(req, res, 404, { valid: false, code, error: 'Invite not found.' });
       }
-      const ch = inv.channel_id ? store.listChannels().find((c) => c.id === inv.channel_id) : null;
+      const ch = inv.channel_id ? store.getChannelById(inv.channel_id) : null;
       return sendBodyJson(req, res, 200, {
         valid: inv.valid,
         code: inv.code,
@@ -2125,12 +2381,16 @@ function reconcileAutoLobbies() {
 }
 
 function handleVoiceLeave(client, notify = true, opts = {}) {
+  clearWhisperTargets(client);
   stopScreenShare(client.uid, { reason: 'left_channel', broadcastState: notify });
   removeWatcherFromAllStreams(client.uid);
+  flushClientTelemetry(client);
   const prev = client.channelId;
   if (!prev) return;
+  const prevTopology = client.roomTopology;
+  const prevServerId = client.voiceServerId || getChannelServerId(prev);
   if (client.voiceSessionId) {
-    const reason = opts.disconnectReason || (opts.skipReconcile ? 'server_switch' : 'leave');
+    const reason = opts.disconnectReason || (shuttingDown ? 'server_restart' : (opts.skipReconcile ? 'server_switch' : 'leave'));
     try { store.closeVoiceSession(client.voiceSessionId, { disconnect_reason: reason }); } catch {}
     client.voiceSessionId = null;
   }
@@ -2138,24 +2398,65 @@ function handleVoiceLeave(client, notify = true, opts = {}) {
   client.voiceServerId = null;
   client.roomTopology = 'mesh';
   client.speaking = false;
-  const remaining = [...clients.values()].filter((c) => c.channelId === prev).length;
+  if (prevTopology === 'sfu') {
+    removeLiveKitParticipant(prev, client.uid);
+  }
+  // Reset moderation flags back to global-only after leaving a server's voice channel.
+  const mod = syncEffectiveVoiceMod(client, null);
+  if (notify && mod.changed && !shuttingDown) {
+    client.conn.sendJson({
+      type: 'voice:mod_enforced',
+      server_muted: mod.serverMuted,
+      server_deafened: mod.serverDeafened,
+      timeout_until: mod.timeoutUntil,
+      by_name: 'Server',
+    });
+  }
+  const remainingMembers = [...clients.values()].filter((c) => c.channelId === prev);
+  const remaining = remainingMembers.length;
   const deletedTemp = remaining === 0 ? store.deleteTempChannel(prev) : false;
-  botEngine?.onUserVoiceChanged(client.uid, null);
-  if (notify) {
-    broadcast({ type: 'voice:peer_left', uid: client.uid, channel_id: prev });
+  if (remaining === 0 || deletedTemp) {
+    cancelSoloSfuTimer(prev);
+    shedChannels.delete(prev);
+  } else {
+    reconcileShedState(prev, remaining, channelHasScreenShare(prev));
+  }
+  if (!shuttingDown) {
+    botEngine?.onUserVoiceChanged(client.uid, null);
+  }
+  if (notify && !shuttingDown) {
+    broadcast({ type: 'voice:peer_left', uid: client.uid, channel_id: prev }, (c) => c.channelId === prev);
     if (!deletedTemp) {
-      broadcastRoomTopology(prev);
-    } else {
-      shedChannels.delete(prev);
+      // Solo-user SFU grace period: keep remaining solo user on SFU for 20s to avoid 1<->2 thrashing.
+      if (remaining === 1 && prevTopology === 'sfu' && remainingMembers[0].roomTopology === 'sfu') {
+        cancelSoloSfuTimer(prev);
+        const timer = setTimeout(() => {
+          soloSfuTimers.delete(prev);
+          const cur = [...clients.values()].filter((c) => c.channelId === prev);
+          if (cur.length <= 1) {
+            const wasSfu = cur.filter((c) => c.roomTopology === 'sfu');
+            broadcastRoomTopology(prev);
+            for (const m of wasSfu) {
+              if (m.roomTopology !== 'sfu') removeLiveKitParticipant(prev, m.uid);
+            }
+          }
+        }, SOLO_SFU_GRACE_MS);
+        timer.unref?.();
+        soloSfuTimers.set(prev, timer);
+      } else {
+        broadcastRoomTopology(prev);
+      }
     }
-    if (!opts.skipPresence) broadcast({ type: 'presence:update', online: presenceSnapshot() });
+    if (!opts.skipPresence) broadcastPresenceSoon();
   }
   if (deletedTemp) {
     tempRoomAccess.delete(prev);
     tempRoomBans.delete(prev);
-    broadcast({ type: 'channels:update', channels: store.listChannels() });
+    if (!shuttingDown) {
+      broadcastToServer(prevServerId, { type: 'channels:update', channels: store.listChannels(prevServerId) });
+    }
   }
-  if (!opts.skipReconcile) reconcileAutoLobbies();
+  if (!opts.skipReconcile && !shuttingDown) reconcileAutoLobbies();
 }
 
 function handleClientMessage(client, rawText) {
@@ -2220,18 +2521,13 @@ function handleClientMessage(client, rawText) {
       client.lastActivityAt = Date.now();
       client.statusMode = userObj.status_mode || 'online';
       client.activity = userObj.activity || {};
+      client.websiteLinked = Boolean(userObj.website_linked);
+      client.hasMic = true;
       client.serverMuted = Boolean(userObj.server_muted);
       client.serverDeafened = Boolean(userObj.server_deafened);
       client.timeoutUntil = Number(userObj.timeout_until || 0);
+      syncEffectiveVoiceMod(client, null);
       const isTimedOut = client.timeoutUntil > Date.now();
-      if (client.serverDeafened) {
-        client.deafened = true;
-        client.muted = true;
-        client.speaking = false;
-      } else if (client.serverMuted || isTimedOut) {
-        client.muted = true;
-        client.speaking = false;
-      }
       client.priorityActive = true;
       client.whisperTargets = new Set();
       client.sfuCapable = Boolean(sfuCapable);
@@ -2310,7 +2606,7 @@ function handleClientMessage(client, rawText) {
       }
 
       broadcast({ type: 'user:updated', user: store.getUser(uid) }, (c) => c.uid !== uid);
-      broadcast({ type: 'presence:update', online: presenceSnapshot() });
+      broadcastPresenceSoon();
       botEngine?.onUserConnected(client);
     };
 
@@ -2767,29 +3063,25 @@ function handleClientMessage(client, rawText) {
         client.conn.sendJson({ type: 'error', error: 'Server member not found.', message: 'Server member not found.' });
         return;
       }
+      let presenceChanged = false;
       for (const s of allUserSessions(targetUid)) {
         if (s.voiceServerId === srvId) {
-          s.serverMuted = updated.server_muted;
-          s.serverDeafened = updated.server_deafened;
-          s.timeoutUntil = updated.timeout_until;
-          if (s.serverDeafened) {
-            s.deafened = true;
-            s.muted = true;
-            s.speaking = false;
-          } else if (s.serverMuted || s.timeoutUntil > Date.now()) {
-            s.muted = true;
-            s.speaking = false;
+          const mod = syncEffectiveVoiceMod(s, srvId);
+          if (mod.serverMuted || mod.serverDeafened || mod.nextTimeoutActive) {
+            clearWhisperTargets(s);
           }
           s.conn.sendJson({
             type: 'voice:mod_enforced',
-            server_muted: updated.server_muted,
-            server_deafened: updated.server_deafened,
-            timeout_until: updated.timeout_until,
+            server_muted: mod.serverMuted,
+            server_deafened: mod.serverDeafened,
+            timeout_until: mod.timeoutUntil,
             by_name: client.nickname,
           });
           syncLiveKitParticipantPublish(s);
+          presenceChanged = true;
         }
       }
+      if (presenceChanged) broadcastPresenceSoon();
       store.logAudit(client.uid, client.nickname, 'SERVER_VOICE_MOD', targetUid, srvId);
       client.conn.sendJson({ type: 'admin:ok', action: 'server:voice_mod', result: updated });
       broadcastAuditUpdate();
@@ -2894,12 +3186,12 @@ function handleClientMessage(client, rawText) {
         return;
       }
       const chId = String(msg.channel_id || '');
-      const chServerId = getChannelServerId(chId);
-      const ch = store.listChannels(chServerId).find((c) => c.id === chId);
+      const ch = store.getChannelById(chId);
       if (!ch || ch.kind !== 'voice') {
         client.conn.sendJson({ type: 'error', message: 'Voice channel not found.' });
         return;
       }
+      const chServerId = ch.server_id || 'main';
       if (store.isServerBanned(chServerId, client.uid)) {
         client.conn.sendJson({ type: 'error', message: 'You are banned from this server.' });
         return;
@@ -2943,17 +3235,22 @@ function handleClientMessage(client, rawText) {
         }
       }
       client.lastActivityAt = Date.now();
+      if (typeof msg.sfu_capable === 'boolean') client.sfuCapable = msg.sfu_capable;
       if (!ch.is_temp_generator) {
         const existingMembers = [...clients.values()].filter((c) => c.channelId === chId && c.uid !== client.uid);
         if (ch.max_users > 0 && existingMembers.length >= ch.max_users && !canBypassCap) {
           client.conn.sendJson({ type: 'error', message: 'Channel is full.' });
           return;
         }
+        // Prevent legacy / spoofed sfu_capable:false clients from joining or downgrading SFU or 4+ member rooms.
+        if (SFU_ENABLED && !client.sfuCapable && (existingMembers.length >= 4 || existingMembers.some((m) => m.roomTopology === 'sfu'))) {
+          client.conn.sendJson({ type: 'error', message: 'Please update or refresh your client to join this voice channel.' });
+          return;
+        }
       }
 
       // Single active voice session per account: joining here moves voice off any other open device.
       promoteVoiceSession(client);
-      handleVoiceLeave(client, true, { skipReconcile: true, skipPresence: true });
 
       let targetChId = chId;
       if (ch.is_temp_generator) {
@@ -2963,28 +3260,10 @@ function handleClientMessage(client, rawText) {
           return;
         }
         targetChId = tempCh.id;
-        broadcast({ type: 'channels:update', channels: store.listChannels() });
+        broadcastToServer(chServerId, { type: 'channels:update', channels: store.listChannels(chServerId) });
       }
 
-      if (typeof msg.sfu_capable === 'boolean') client.sfuCapable = msg.sfu_capable;
-      const currentMembers = [...clients.values()].filter((c) => c.channelId === targetChId && c.uid !== client.uid);
-      client.channelId = targetChId;
-      client.voiceServerId = chServerId;
-      client.speaking = false;
-      const useSfu = computeRoomTopology(currentMembers.length + 1, targetChId, [client, ...currentMembers]).topology === 'sfu';
-      try {
-        client.voiceSessionId = store.openVoiceSession({
-          uid: client.uid,
-          server_id: chServerId,
-          channel_id: targetChId,
-          transport: useSfu ? 'sfu' : 'p2p',
-        });
-      } catch {}
-
-      sendVoiceJoinAndTopology(client, targetChId, currentMembers);
-      broadcast({ type: 'presence:update', online: presenceSnapshot() });
-      botEngine?.onUserVoiceChanged(client.uid, targetChId);
-      reconcileAutoLobbies();
+      enterVoiceChannel(client, targetChId, { serverId: chServerId });
       if (String(targetChId) === '9') {
         notifySupportStaff({
           actorUid: client.uid,
@@ -2997,7 +3276,14 @@ function handleClientMessage(client, rawText) {
     }
 
     case 'sfu:refresh_token': {
-      if (!SFU_ENABLED || !client.channelId || client.roomTopology !== 'sfu') return;
+      if (!SFU_ENABLED || !client.channelId || client.roomTopology !== 'sfu') {
+        client.conn.sendJson({
+          type: 'sfu:token_unavailable',
+          channel_id: client.channelId || null,
+          topology: client.roomTopology || 'mesh',
+        });
+        return;
+      }
       if (!checkSlidingRateLimit(sfuRefreshRateMap, client.uid, 6, 60_000)) return;
       const sfuRoom = `ch_${String(client.channelId)}`;
       const sfuToken = mintLiveKitToken({
@@ -3005,6 +3291,8 @@ function handleClientMessage(client, rawText) {
         displayName: client.nickname,
         roomId: sfuRoom,
         canPublish: canClientPublishInChannel(client, client.channelId),
+        canSubscribe: !client.serverDeafened,
+        ttlSec: LK_DEFAULT_TTL_SEC,
       });
       client.conn.sendJson({
         type: 'sfu:token',
@@ -3012,6 +3300,7 @@ function handleClientMessage(client, rawText) {
         sfu_url: SFU_URL,
         sfu_room: sfuRoom,
         sfu_token: sfuToken,
+        ttl_sec: LK_DEFAULT_TTL_SEC,
       });
       return;
     }
@@ -3026,22 +3315,30 @@ function handleClientMessage(client, rawText) {
     }
 
     case 'voice:state': {
+      if (clients.get(client.uid) !== client) return;
       if (!checkSlidingRateLimit(voiceStateRateMap, client.uid, 15, 1_000)) return;
-      const isTimedOut = Number(client.timeoutUntil || 0) > Date.now();
+      const now = Date.now();
+      const prevTimeout = Number(client.timeoutUntil || 0);
+      const isTimedOut = prevTimeout > now;
+      if (prevTimeout > 0 && !isTimedOut) {
+        client.timeoutUntil = 0;
+        syncLiveKitParticipantPublish(client);
+      }
       const forceMuted = Boolean(client.serverMuted || client.serverDeafened || isTimedOut);
       const forceDeaf = Boolean(client.serverDeafened);
       const speakDenied = Boolean(client.channelId && store.evaluateChannelPerm(client.uid, client.channelId, 'speak') === 'deny');
       if (typeof msg.muted === 'boolean') client.muted = forceMuted ? true : msg.muted;
       if (typeof msg.deafened === 'boolean') client.deafened = forceDeaf ? true : msg.deafened;
+      if (typeof msg.has_mic === 'boolean') client.hasMic = msg.has_mic;
       if (forceMuted) client.muted = true;
       if (forceDeaf) client.deafened = true;
       if (typeof msg.afk === 'boolean') client.afk = msg.afk;
       if (typeof msg.speaking === 'boolean') {
         client.speaking = !forceMuted && !speakDenied && !client.muted && msg.speaking;
-        if (client.speaking) client.lastActivityAt = Date.now();
+        if (client.speaking) client.lastActivityAt = now;
       }
       if (typeof msg.muted === 'boolean' || typeof msg.deafened === 'boolean') {
-        client.lastActivityAt = Date.now();
+        client.lastActivityAt = now;
       }
       if (forceMuted || speakDenied) client.speaking = false;
       if (typeof msg.priority_active === 'boolean') {
@@ -3051,8 +3348,7 @@ function handleClientMessage(client, rawText) {
           client.priorityRevoked = !msg.priority_active;
         }
       }
-      broadcast({ type: 'presence:update', online: presenceSnapshot() });
-      botEngine?.onUserVoiceChanged(client.uid, client.channelId);
+      broadcastPresenceSoon();
       return;
     }
 
@@ -3072,11 +3368,12 @@ function handleClientMessage(client, rawText) {
       target.priorityGranted = enabled;
       target.priorityActive = enabled;
       target.priorityRevoked = !enabled;
-      broadcast({ type: 'presence:update', online: presenceSnapshot() });
+      broadcastPresenceSoon();
       return;
     }
 
     case 'ice:refresh': {
+      if (!checkSlidingRateLimit(iceRefreshRateMap, client.uid, 6, 60_000)) return;
       client.conn.sendJson({ type: 'ice:refresh', ice_servers: buildIceServers(client.uid) });
       return;
     }
@@ -3084,13 +3381,14 @@ function handleClientMessage(client, rawText) {
     case 'conn:ping': {
       const rttRaw = msg.rtt_ms;
       if (client.userSessionId && typeof rttRaw === 'number' && Number.isFinite(rttRaw) && rttRaw >= 0 && rttRaw <= 10000) {
-        try {
-          store.updateUserSessionPing(client.userSessionId, {
+        client._pendingPing = {
+          userSessionId: client.userSessionId,
+          payload: {
             ping_ms: rttRaw,
             server_id: client.viewingServerId || 'main',
             had_lag_spike: rttRaw >= 180,
-          });
-        } catch {}
+          },
+        };
       }
       client.conn.sendJson({ type: 'conn:pong', ts: Number(msg.ts) || 0 });
       return;
@@ -3108,23 +3406,25 @@ function handleClientMessage(client, rawText) {
       const lossPct = clamp(msg.loss_pct, 0, 100);
       const jitterMs = clamp(msg.jitter_ms, 0, 5000);
       if (client.voiceSessionId) {
-        try {
-          store.updateVoiceSessionTelemetry(client.voiceSessionId, {
+        client._pendingTelemetry = {
+          voiceSessionId: client.voiceSessionId,
+          payload: {
             ...(rttMs !== null ? { rtt_ms: rttMs } : {}),
             ...(lossPct !== null ? { loss_pct: lossPct } : {}),
             ...(jitterMs !== null ? { jitter_ms: jitterMs } : {}),
             ...(msg.transport ? { transport: String(msg.transport) } : {}),
-          });
-        } catch {}
+          },
+        };
       }
       if (client.userSessionId && rttMs !== null && rttMs > 0) {
-        try {
-          store.updateUserSessionPing(client.userSessionId, {
+        client._pendingPing = {
+          userSessionId: client.userSessionId,
+          payload: {
             ping_ms: rttMs,
             server_id: client.viewingServerId || 'main',
             had_lag_spike: rttMs >= 180,
-          });
-        } catch {}
+          },
+        };
       }
       return;
     }
@@ -3157,6 +3457,15 @@ function handleClientMessage(client, rawText) {
     }
 
     case 'whisper:start': {
+      if (clients.get(client.uid) !== client) return;
+      if (!checkSlidingRateLimit(whisperStartRateMap, client.uid, 10, 10_000)) {
+        client.conn.sendJson({ type: 'error', message: 'Slow down starting whispers.' });
+        return;
+      }
+      if (!client.channelId) {
+        client.conn.sendJson({ type: 'error', message: 'Join a voice channel to whisper.' });
+        return;
+      }
       if (store.getServerConfig().lockdown_enabled && !isAdminUser(client.uid)) {
         client.conn.sendJson({ type: 'error', message: 'Server is currently in lockdown.' });
         return;
@@ -3166,23 +3475,34 @@ function handleClientMessage(client, rawText) {
         client.conn.sendJson({ type: 'error', message: 'You cannot whisper while muted or timed out.' });
         return;
       }
+      const mySrvId = client.voiceServerId || getChannelServerId(client.channelId);
       const targetType = msg.target_type;
-      const targetIds = Array.isArray(msg.target_ids) ? msg.target_ids.map(String) : [];
+      const targetIds = Array.isArray(msg.target_ids) ? msg.target_ids.slice(0, 20).map(String) : [];
+      const canWhisperTo = (target) => {
+        if (!target || target.uid === client.uid) return false;
+        if (!target.channelId) return false;
+        const targetSrvId = target.voiceServerId || getChannelServerId(target.channelId);
+        if (targetSrvId !== mySrvId) return false;
+        if (store.isBlocked(target.uid, client.uid) || store.isBlocked(client.uid, target.uid)) return false;
+        if (store.evaluateChannelPerm(client.uid, target.channelId, 'view') === 'deny') return false;
+        return true;
+      };
       const resolvedSet = new Set();
       if (targetType === 'users') {
         for (const id of targetIds) {
-          if (id !== client.uid && clients.has(id)) resolvedSet.add(id);
+          const t = clients.get(id);
+          if (canWhisperTo(t)) resolvedSet.add(id);
         }
       } else if (targetType === 'channels') {
         const chSet = new Set(targetIds);
         for (const c of clients.values()) {
-          if (c.uid !== client.uid && c.channelId && chSet.has(c.channelId)) {
+          if (c.channelId && chSet.has(c.channelId) && canWhisperTo(c)) {
             resolvedSet.add(c.uid);
           }
         }
       } else if (targetType === 'admins') {
         for (const c of clients.values()) {
-          if (c.uid !== client.uid && isAdminUser(c.uid)) {
+          if (isAdminUser(c.uid) && canWhisperTo(c)) {
             resolvedSet.add(c.uid);
           }
         }
@@ -3220,6 +3540,7 @@ function handleClientMessage(client, rawText) {
     }
 
     case 'whisper:stop': {
+      if (clients.get(client.uid) !== client) return;
       clearWhisperTargets(client);
       client.conn.sendJson({ type: 'whisper:stopped' });
       return;
@@ -3228,6 +3549,8 @@ function handleClientMessage(client, rawText) {
     case 'rtc:offer':
     case 'rtc:answer':
     case 'rtc:ice': {
+      if (clients.get(client.uid) !== client) return;
+      if (!checkSlidingRateLimit(rtcSignalRateMap, client.uid, 60, 5_000)) return;
       const target = clients.get(String(msg.target_uid || ''));
       if (!target) return;
       if (msg.whisper === true) {
@@ -3358,7 +3681,7 @@ function handleClientMessage(client, rawText) {
           return;
         }
         if (!chId.startsWith('dm:')) {
-          const chObj = store.listChannels().find((c) => c.id === chId);
+          const chObj = store.getChannelById(chId);
           const slowSec = Number(chObj?.slowmode_sec || 0);
           if (slowSec > 0) {
             const smKey = `${client.uid}:${chId}`;
@@ -3677,7 +4000,7 @@ function handleClientMessage(client, rawText) {
     // -------- Temp Room Owner Controls --------
     case 'temp:update': {
       const chId = String(msg.channel_id || '');
-      const ch = store.listChannels().find((c) => c.id === chId);
+      const ch = store.getChannelById(chId);
       if (!ch || !ch.is_temp) {
         client.conn.sendJson({ type: 'error', message: 'Temporary room not found.' });
         return;
@@ -3695,14 +4018,15 @@ function handleClientMessage(client, rawText) {
       if (msg.is_locked !== undefined) patch.is_locked = Boolean(msg.is_locked);
       if (msg.password !== undefined) patch.password = msg.password ? String(msg.password) : null;
       store.updateChannel(chId, patch);
-      broadcast({ type: 'channels:update', channels: store.listChannels() });
+      const chSrv = ch.server_id || 'main';
+      broadcastToServer(chSrv, { type: 'channels:update', channels: store.listChannels(chSrv) });
       return;
     }
 
     case 'temp:kick': {
       const chId = String(msg.channel_id || '');
       const targetUid = String(msg.target_uid || '');
-      const ch = store.listChannels().find((c) => c.id === chId);
+      const ch = store.getChannelById(chId);
       if (!ch || !ch.is_temp) {
         client.conn.sendJson({ type: 'error', message: 'Temporary room not found.' });
         return;
@@ -3724,7 +4048,7 @@ function handleClientMessage(client, rawText) {
 
     case 'temp:set_access': {
       const chId = String(msg.channel_id || '');
-      const ch = store.listChannels().find((c) => c.id === chId);
+      const ch = store.getChannelById(chId);
       if (!ch || !ch.is_temp) return;
       const perms = store.getUserPermissions(client.uid);
       if (ch.temp_owner_uid !== client.uid && !perms.owner && !perms.admin) {
@@ -3740,7 +4064,7 @@ function handleClientMessage(client, rawText) {
     case 'temp:ban': {
       const chId = String(msg.channel_id || '');
       const targetUid = String(msg.target_uid || '');
-      const ch = store.listChannels().find((c) => c.id === chId);
+      const ch = store.getChannelById(chId);
       if (!ch || !ch.is_temp || !targetUid || targetUid === ch.temp_owner_uid) return;
       const perms = store.getUserPermissions(client.uid);
       if (ch.temp_owner_uid !== client.uid && !perms.owner && !perms.admin) {
@@ -3762,7 +4086,7 @@ function handleClientMessage(client, rawText) {
     case 'temp:mute': {
       const chId = String(msg.channel_id || '');
       const targetUid = String(msg.target_uid || '');
-      const ch = store.listChannels().find((c) => c.id === chId);
+      const ch = store.getChannelById(chId);
       if (!ch || !ch.is_temp || !targetUid || targetUid === ch.temp_owner_uid) return;
       const perms = store.getUserPermissions(client.uid);
       if (ch.temp_owner_uid !== client.uid && !perms.owner && !perms.admin) {
@@ -3773,7 +4097,7 @@ function handleClientMessage(client, rawText) {
       if (!target || target.channelId !== chId) return;
       target.muted = Boolean(msg.muted !== false);
       if (target.muted) target.speaking = false;
-      broadcast({ type: 'presence:update', online: presenceSnapshot() });
+      broadcastPresenceSoon();
       target.conn.sendJson({ type: 'toast', message: target.muted ? 'Muted by temp room owner.' : 'Unmuted by temp room owner.' });
       return;
     }
@@ -3857,11 +4181,34 @@ function handleClientMessage(client, rawText) {
         client.conn.sendJson({ type: 'error', error: 'Channel belongs to another server.', message: 'Channel belongs to another server.' });
         return;
       }
-      const res = store.deleteChannel(chId);
-      if (!res.ok) {
-        client.conn.sendJson({ type: 'error', message: res.error });
+      // Guard non-deletable default channel before evicting occupants.
+      const existingCh = store.getChannelById(chId);
+      if (!existingCh) {
+        client.conn.sendJson({ type: 'error', message: 'Channel not found.' });
         return;
       }
+      if (existingCh.is_default) {
+        client.conn.sendJson({ type: 'error', message: 'Cannot delete the default entrance channel.' });
+        return;
+      }
+      // Evict all occupants cleanly (closing voice sessions + removing from LiveKit) BEFORE deleting from SQLite.
+      const occupants = [...clients.values()].filter((c) => c.channelId === chId);
+      for (const occ of occupants) {
+        handleVoiceLeave(occ, true, { disconnectReason: 'kicked', skipReconcile: true, skipPresence: true });
+        occ.conn.sendJson({ type: 'voice:left', reason: 'channel_deleted', message: 'Channel was deleted.' });
+      }
+      cancelSoloSfuTimer(chId);
+      shedChannels.delete(chId);
+      tempRoomAccess.delete(chId);
+      tempRoomBans.delete(chId);
+      if (store.getChannelById(chId)) {
+        const res = store.deleteChannel(chId);
+        if (!res.ok) {
+          client.conn.sendJson({ type: 'error', message: res.error });
+          return;
+        }
+      }
+      if (occupants.length > 0) broadcastPresenceSoon();
       store.logAudit(client.uid, client.nickname, 'CHANNEL_DELETE', chId, 'Removed channel');
       broadcastToServer(targetSrvId, { type: 'channels:update', channels: store.listChannels(targetSrvId) });
       broadcast({ type: 'audit:update', audit_log: store.listAudit(60) }, (c) => c.clientType === 'desktop' && isAdminUser(c.uid));
@@ -3938,6 +4285,7 @@ function handleClientMessage(client, rawText) {
       const r = store.updateRole(roleId, patchObj);
       if (!r) return;
       invalidateAllPowerCaches();
+      syncLiveKitForVoiceUsers();
       const targetSrvId = r.server_id || srvId;
       store.logAudit(client.uid, client.nickname, 'ROLE_UPDATE', r.name, r.category);
       broadcastToServer(targetSrvId, { type: 'roles:update', roles: store.listRoles(targetSrvId, { includeHiddenGlobal: true }) }, (c) => store.isGlobalAdmin(c.uid));
@@ -3973,6 +4321,7 @@ function handleClientMessage(client, rawText) {
         return;
       }
       invalidateAllPowerCaches();
+      syncLiveKitForVoiceUsers();
       store.logAudit(client.uid, client.nickname, 'ROLE_DELETE', roleId, 'Deleted role');
       broadcastToServer(srvId, { type: 'roles:update', roles: store.listRoles(srvId, { includeHiddenGlobal: true }) }, (c) => store.isGlobalAdmin(c.uid));
       broadcastToServer(srvId, { type: 'roles:update', roles: store.listRoles(srvId, { includeHiddenGlobal: false }) }, (c) => !store.isGlobalAdmin(c.uid));
@@ -3997,6 +4346,7 @@ function handleClientMessage(client, rawText) {
         return;
       }
       invalidatePowerCache(targetUid);
+      syncLiveKitForVoiceUsers((c) => c.uid === targetUid);
       store.logAudit(client.uid, client.nickname, 'USER_ROLES', res.user?.nickname || targetUid, `${res.user?.roles.length || 0} roles`);
       broadcast({ type: 'user:updated', user: res.user }, (c) => store.isGlobalAdmin(c.uid));
       broadcast({ type: 'user:updated', user: filterHiddenRolesForViewer(res.user, false) }, (c) => !store.isGlobalAdmin(c.uid));
@@ -4070,33 +4420,19 @@ function handleClientMessage(client, rawText) {
 
       const targets = allUserSessions(targetUid);
       for (const target of targets) {
-        target.serverMuted = updated.server_muted;
-        target.serverDeafened = updated.server_deafened;
-        target.timeoutUntil = updated.timeout_until;
-        const isTimedOut = target.timeoutUntil > Date.now();
-        if (target.serverDeafened) {
-          target.deafened = true;
-          target.muted = true;
-          target.speaking = false;
-        } else if (target.serverMuted || isTimedOut) {
-          target.muted = true;
-          target.speaking = false;
-        }
-        if (target.serverMuted || target.serverDeafened || isTimedOut) {
-          clearWhisperTargets(target);
-        }
+        const mod = syncEffectiveVoiceMod(target, target.voiceServerId || null);
         target.conn.sendJson({
           type: 'voice:mod_enforced',
-          server_muted: updated.server_muted,
-          server_deafened: updated.server_deafened,
-          timeout_until: updated.timeout_until,
+          server_muted: mod.serverMuted,
+          server_deafened: mod.serverDeafened,
+          timeout_until: mod.timeoutUntil,
           by_name: client.nickname,
         });
         syncLiveKitParticipantPublish(target);
       }
 
       broadcast({ type: 'user:updated', user: updated });
-      broadcast({ type: 'presence:update', online: presenceSnapshot() });
+      broadcastPresenceSoon();
       broadcast({ type: 'audit:update', audit_log: store.listAudit(60) }, (c) => c.clientType === 'desktop' && isAdminUser(c.uid));
       return;
     }
@@ -4116,8 +4452,8 @@ function handleClientMessage(client, rawText) {
       if (!requireDesktopAdmin(client, ['move', 'moveUsers'])) return;
       const uids = (Array.isArray(msg.target_uids) ? msg.target_uids : [msg.target_uid]).map(String);
       const chId = String(msg.channel_id || '');
-      const destCh = store.listChannels().find((c) => c.id === chId && c.kind === 'voice');
-      if (!destCh) {
+      const destCh = store.getChannelById(chId);
+      if (!destCh || destCh.kind !== 'voice') {
         client.conn.sendJson({ type: 'error', message: 'Destination voice channel not found.' });
         return;
       }
@@ -4139,7 +4475,7 @@ function handleClientMessage(client, rawText) {
         if (moveHumanToChannel(target, chId, 'You were moved by an administrator.')) moved++;
       }
       store.logAudit(client.uid, client.nickname, 'USER_MOVE', `${moved} user(s)`, `→ #${chId}`);
-      broadcast({ type: 'presence:update', online: presenceSnapshot() });
+      broadcastPresenceSoon();
       broadcast({ type: 'audit:update', audit_log: store.listAudit(60) }, (c) => c.clientType === 'desktop' && isAdminUser(c.uid));
       return;
     }
@@ -4216,6 +4552,9 @@ function handleClientMessage(client, rawText) {
       }
       for (const active of [...clients.values()]) {
         if (store.checkBan({ uid: active.uid, hwid: active.hwid, ip: active.ip })) {
+          if (active.channelId && active.roomTopology === 'sfu') {
+            removeLiveKitParticipant(active.channelId, active.uid);
+          }
           active.conn.sendJson({ type: 'auth:banned', scope: ban.scope, reason: ban.reason, expires_at: ban.expires_at });
           active.conn.close(4003, 'Banned');
         }
@@ -4321,8 +4660,8 @@ function handleClientMessage(client, rawText) {
         client.conn.sendJson({ type: 'error', error: 'Channel belongs to another server.', message: 'Channel belongs to another server.' });
         return;
       }
-      const ch = store.listChannels(targetSrvId).find((c) => c.id === chId);
-      if (!ch) {
+      const ch = store.getChannelById(chId);
+      if (!ch || (ch.server_id || 'main') !== targetSrvId) {
         client.conn.sendJson({ type: 'error', message: 'Channel not found.' });
         return;
       }
@@ -4339,7 +4678,7 @@ function handleClientMessage(client, rawText) {
       }
       store.logAudit(client.uid, client.nickname, 'CHANNEL_PERMS', ch.name, `${overrides.length} override(s)`);
       broadcastToServer(targetSrvId, { type: 'channels:update', channels: store.listChannels(targetSrvId) });
-      if (presenceChanged) broadcast({ type: 'presence:update', online: presenceSnapshot() });
+      if (presenceChanged) broadcastPresenceSoon();
       broadcastAuditUpdate();
       return;
     }
@@ -4512,8 +4851,8 @@ function handleClientMessage(client, rawText) {
         if (action === 'move') {
           if (!requireDesktopAdmin(client, 'moveUsers')) return;
           const chId = String(msg.channel_id || '');
-          const destCh = store.listChannels().find((c) => c.id === chId && c.kind === 'voice');
-          if (!destCh) {
+          const destCh = store.getChannelById(chId);
+          if (!destCh || destCh.kind !== 'voice') {
             client.conn.sendJson({ type: 'error', message: 'Destination voice channel not found.' });
             return;
           }
@@ -4521,14 +4860,19 @@ function handleClientMessage(client, rawText) {
             if (!checkPowerHierarchy(client, rawUid, 'modify_power')) continue;
             const target = clients.get(rawUid);
             if (!target || target.channelId === chId) continue;
-            handleVoiceLeave(target, true);
-            target.channelId = chId;
-            const peers = [...clients.values()].filter((c) => c.channelId === chId && c.uid !== target.uid);
-            sendVoiceJoinAndTopology(target, chId, peers);
-            target.conn.sendJson({ type: 'toast', message: 'You were moved by an administrator.' });
+            enterVoiceChannel(target, chId, {
+              serverId: destCh.server_id || 'main',
+              toastMsg: 'You were moved by an administrator.',
+              leaveReason: 'server_switch',
+              skipReconcile: true,
+              skipPresence: true,
+            });
             affected++;
           }
-          if (affected > 0) broadcast({ type: 'presence:update', online: presenceSnapshot() });
+          if (affected > 0) {
+            reconcileAutoLobbies();
+            broadcastPresenceSoon();
+          }
         } else if (action === 'server_mute' || action === 'server_unmute') {
           if (!requireDesktopAdmin(client, ['serverMute', 'kickBan'])) return;
           const muteVal = action === 'server_mute';
@@ -4537,17 +4881,12 @@ function handleClientMessage(client, rawText) {
             const updated = store.setUserVoiceModeration(rawUid, { server_muted: muteVal });
             if (!updated) continue;
             for (const target of allUserSessions(rawUid)) {
-              target.serverMuted = updated.server_muted;
-              if (muteVal) {
-                target.muted = true;
-                target.speaking = false;
-                clearWhisperTargets(target);
-              }
+              const mod = syncEffectiveVoiceMod(target, target.voiceServerId || null);
               target.conn.sendJson({
                 type: 'voice:mod_enforced',
-                server_muted: updated.server_muted,
-                server_deafened: updated.server_deafened,
-                timeout_until: updated.timeout_until,
+                server_muted: mod.serverMuted,
+                server_deafened: mod.serverDeafened,
+                timeout_until: mod.timeoutUntil,
                 by_name: client.nickname,
               });
               syncLiveKitParticipantPublish(target);
@@ -4555,7 +4894,7 @@ function handleClientMessage(client, rawText) {
             broadcast({ type: 'user:updated', user: updated });
             affected++;
           }
-          if (affected > 0) broadcast({ type: 'presence:update', online: presenceSnapshot() });
+          if (affected > 0) broadcastPresenceSoon();
         } else if (action === 'kick') {
           if (!requireDesktopAdmin(client, ['kick', 'kickBan'])) return;
           const fromChannel = Boolean(msg.from_channel);
@@ -4770,8 +5109,17 @@ function handleClientMessage(client, rawText) {
 
     // -------- Ultra-Fast P2P Screen Share Signaling (480p24 Free, 720p30 VIP, 1080p60 VIP+) --------
     case 'screen:start': {
+      if (clients.get(client.uid) !== client) return;
+      if (!checkSlidingRateLimit(screenStartRateMap, client.uid, 4, 10_000)) {
+        client.conn.sendJson({ type: 'error', message: 'Slow down starting screen share.' });
+        return;
+      }
       if (!client.channelId) {
         client.conn.sendJson({ type: 'error', message: 'Join a voice channel to share your screen.' });
+        return;
+      }
+      if (client.serverMuted || client.serverDeafened || Number(client.timeoutUntil || 0) > Date.now()) {
+        client.conn.sendJson({ type: 'error', message: 'You cannot share your screen while muted, deafened, or timed out.' });
         return;
       }
       const u = store.getUser(client.uid);
@@ -4800,12 +5148,15 @@ function handleClientMessage(client, rawText) {
         watchers: new Set(),
       };
       activeStreams.set(client.uid, stream);
+      client.lastActivityAt = Date.now();
       if (client.voiceSessionId) {
         try { store.updateVoiceSessionTelemetry(client.voiceSessionId, { had_screen_share: 1 }); } catch {}
       }
+      const roomMembers = [...clients.values()].filter((c) => c.channelId === chId);
+      reconcileShedState(chId, roomMembers.length, true);
       broadcastRoomTopology(chId);
-      broadcastScreenState();
-      broadcast({ type: 'presence:update', online: presenceSnapshot() });
+      broadcastScreenState(chId);
+      broadcastPresenceSoon();
       broadcast(
         { type: 'toast', message: `${client.nickname} started sharing screen (${h}p${fr}).` },
         (c) => c.channelId === chId && c.uid !== client.uid
@@ -4814,13 +5165,15 @@ function handleClientMessage(client, rawText) {
     }
 
     case 'screen:stop': {
+      if (clients.get(client.uid) !== client) return;
       if (stopScreenShare(client.uid, { reason: 'stopped', broadcastState: true })) {
-        broadcast({ type: 'presence:update', online: presenceSnapshot() });
+        broadcastPresenceSoon();
       }
       return;
     }
 
     case 'screen:update': {
+      if (clients.get(client.uid) !== client) return;
       const stream = activeStreams.get(client.uid);
       if (!stream) return;
       if (typeof msg.voiceMutedForViewers === 'boolean') {
@@ -4829,11 +5182,12 @@ function handleClientMessage(client, rawText) {
       if (typeof msg.hasAudio === 'boolean') {
         stream.hasAudio = msg.hasAudio;
       }
-      broadcastScreenState();
+      broadcastScreenState(stream.channelId);
       return;
     }
 
     case 'screen:watch': {
+      if (clients.get(client.uid) !== client) return;
       const streamerUid = String(msg.streamer_uid || msg.streamerUid || '');
       if (!streamerUid || streamerUid === client.uid) return;
       const stream = activeStreams.get(streamerUid);
@@ -4850,6 +5204,7 @@ function handleClientMessage(client, rawText) {
         stopScreenShare(streamerUid, { reason: 'offline', broadcastState: true });
         return;
       }
+      client.lastActivityAt = Date.now();
       if (!stream.watchers.has(client.uid)) {
         stream.watchers.add(client.uid);
         streamer.conn.sendJson({
@@ -4857,12 +5212,13 @@ function handleClientMessage(client, rawText) {
           watcher_uid: client.uid,
           watcher_name: client.nickname,
         });
-        broadcastScreenState();
+        broadcastScreenState(stream.channelId);
       }
       return;
     }
 
     case 'screen:unwatch': {
+      if (clients.get(client.uid) !== client) return;
       const streamerUid = String(msg.streamer_uid || msg.streamerUid || '');
       const stream = activeStreams.get(streamerUid);
       if (!stream) return;
@@ -4871,7 +5227,7 @@ function handleClientMessage(client, rawText) {
         if (streamer) {
           streamer.conn.sendJson({ type: 'screen:watcher_left', watcher_uid: client.uid });
         }
-        broadcastScreenState();
+        broadcastScreenState(stream.channelId);
       }
       return;
     }
@@ -4879,6 +5235,8 @@ function handleClientMessage(client, rawText) {
     case 'screen:offer':
     case 'screen:answer':
     case 'screen:ice': {
+      if (clients.get(client.uid) !== client) return;
+      if (!checkSlidingRateLimit(screenSignalRateMap, client.uid, 60, 5_000)) return;
       const toUid = String(msg.to_uid || msg.target_uid || '');
       if (!toUid) return;
       const target = clients.get(toUid);
@@ -4901,6 +5259,7 @@ function handleClientMessage(client, rawText) {
     }
 
     case 'screen:react': {
+      if (clients.get(client.uid) !== client) return;
       const streamerUid = String(msg.streamer_uid || msg.streamerUid || '');
       const stream = activeStreams.get(streamerUid);
       if (!stream || !client.channelId || client.channelId !== stream.channelId) return;
@@ -4908,6 +5267,7 @@ function handleClientMessage(client, rawText) {
       const ALLOWED_SS_REACT = new Set(['🔥', '😂', '👏', '❤️', '😮', '💀', '👍']);
       const emoji = String(msg.emoji || '').trim();
       if (!ALLOWED_SS_REACT.has(emoji)) return;
+      client.lastActivityAt = Date.now();
       const payload = {
         type: 'screen:react',
         streamer_uid: streamerUid,
@@ -4922,6 +5282,7 @@ function handleClientMessage(client, rawText) {
     }
 
     case 'screen:draw': {
+      if (clients.get(client.uid) !== client) return;
       const streamerUid = String(msg.streamer_uid || msg.streamerUid || '');
       const stream = activeStreams.get(streamerUid);
       if (!stream || !client.channelId || client.channelId !== stream.channelId) return;
@@ -5081,7 +5442,7 @@ function handleClientMessage(client, rawText) {
         status: updated.status_mode,
         activity: updated.activity,
       });
-      broadcast({ type: 'presence:update', online: presenceSnapshot() });
+      broadcastPresenceSoon();
       return;
     }
 
@@ -5138,6 +5499,7 @@ function handleClientMessage(client, rawText) {
       }
       const updated = store.setWebsiteLinked(client.uid, false);
       if (updated) {
+        client.websiteLinked = false;
         broadcast({ type: 'user:updated', user: updated });
         client.conn.sendJson({ type: 'toast', message: 'DLP account disconnected.' });
       }
@@ -5202,7 +5564,7 @@ function handleClientMessage(client, rawText) {
         s.conn.sendJson({ type: 'auth:deleted', message: 'Account deleted.' });
         s.conn.close(4008, 'Account deleted');
       }
-      broadcast({ type: 'presence:update', online: presenceSnapshot() });
+      broadcastPresenceSoon();
       return;
     }
 
@@ -5701,6 +6063,7 @@ server.on('upgrade', (req, socket, head) => {
     channelId: null,
     muted: false,
     deafened: false,
+    hasMic: true,
     afk: false,
     speaking: false,
     serverMuted: false,
@@ -5712,13 +6075,17 @@ server.on('upgrade', (req, socket, head) => {
     lastActivityAt: Date.now(),
     statusMode: 'online',
     activity: {},
+    websiteLinked: false,
     userSessionId: null,
     voiceSessionId: null,
     lastTelemetryAt: 0,
+    _pendingPing: null,
+    _pendingTelemetry: null,
     conn: null,
   };
 
   let cleaned = false;
+  let ipCounted = false;
   const conn = attachWebSocket(req, socket, head, {
     getMaxPayload: () => (client.authed ? POST_AUTH_MAX_PAYLOAD : PRE_AUTH_MAX_PAYLOAD),
     isOriginAllowed,
@@ -5731,10 +6098,14 @@ server.on('upgrade', (req, socket, head) => {
         client.authTimer = null;
       }
       allSockets.delete(conn);
-      const nextCount = (socketsByIp.get(ip) || 1) - 1;
-      if (nextCount <= 0) socketsByIp.delete(ip);
-      else socketsByIp.set(ip, nextCount);
+      if (ipCounted) {
+        ipCounted = false;
+        const nextCount = (socketsByIp.get(ip) || 1) - 1;
+        if (nextCount <= 0) socketsByIp.delete(ip);
+        else socketsByIp.set(ip, nextCount);
+      }
       if (client.uid) {
+        flushClientTelemetry(client);
         if (client.userSessionId) {
           try { store.closeUserSession(client.userSessionId); } catch {}
           client.userSessionId = null;
@@ -5743,24 +6114,26 @@ server.on('upgrade', (req, socket, head) => {
           // Another device for this account is still primary/online.
         } else if (clients.get(client.uid) === client) {
           clearWhisperTargets(client);
-          stopScreenShare(client.uid, { reason: 'disconnected', broadcastState: true });
+          stopScreenShare(client.uid, { reason: 'disconnected', broadcastState: !shuttingDown });
           removeWatcherFromAllStreams(client.uid);
-          handleVoiceLeave(client, true, { disconnectReason: 'network_drop' });
+          handleVoiceLeave(client, !shuttingDown, { disconnectReason: shuttingDown ? 'server_restart' : 'network_drop' });
+          const now = Date.now();
+          const elapsedSec = Math.max(0, Math.floor((now - Number(client.connectedAt || now)) / 1000));
+          try { store.addUserConnectedSeconds?.(client.uid, elapsedSec); } catch {}
           const remainingExtras = extraSessions.get(client.uid);
           const promoted = remainingExtras ? remainingExtras.values().next().value : null;
           if (promoted) {
             remainingExtras.delete(promoted);
             if (remainingExtras.size === 0) extraSessions.delete(client.uid);
+            promoted.connectedAt = now;
             clients.set(client.uid, promoted);
-            broadcast({ type: 'presence:update', online: presenceSnapshot() });
+            if (!shuttingDown) broadcastPresenceSoon();
           } else {
-            const elapsedSec = Math.max(0, Math.floor((Date.now() - Number(client.connectedAt || Date.now())) / 1000));
-            try { store.addUserConnectedSeconds?.(client.uid, elapsedSec); } catch {}
             clients.delete(client.uid);
-            if (store.getUser(client.uid)?.website_linked) {
+            if (client.websiteLinked) {
               botEngine?.queueWebsitePresence?.(client.uid, false, false);
             }
-            broadcast({ type: 'presence:update', online: presenceSnapshot() });
+            if (!shuttingDown) broadcastPresenceSoon();
           }
         }
       }
@@ -5773,6 +6146,7 @@ server.on('upgrade', (req, socket, head) => {
   client.conn = conn;
   allSockets.add(conn);
   socketsByIp.set(ip, ipCount + 1);
+  ipCounted = true;
 
   client.authNonce = crypto.randomBytes(32).toString('hex');
   client.authTimer = setTimeout(() => {
@@ -5812,42 +6186,103 @@ setInterval(() => {
   }
 }, 30_000).unref?.();
 
-// Auto-AFK idle voice mover (60s interval)
+// Batched telemetry/ping flush (30s interval)
+const telemetryFlushTimer = setInterval(() => {
+  try { flushAllPendingTelemetry(); } catch {}
+}, 30_000);
+telemetryFlushTimer.unref?.();
+
+// Per-server Auto-AFK idle voice mover (60s interval)
 setInterval(() => {
-  const cfg = store.getServerConfig();
-  const afkMins = Number(cfg.auto_afk_mins || 0);
-  const afkChId = String(cfg.auto_afk_channel_id || '').trim();
-  if (afkMins <= 0 || !afkChId) return;
-  const afkCh = store.listChannels().find((c) => c.id === afkChId && c.kind === 'voice');
-  if (!afkCh) return;
-  const cutoff = Date.now() - afkMins * 60_000;
+  if (shuttingDown) return;
+  const now = Date.now();
+  const mainCfg = store.getServerConfig();
+  const srvAfkCache = new Map();
+  const getAfkCfg = (srvId) => {
+    const sid = String(srvId || 'main');
+    if (srvAfkCache.has(sid)) return srvAfkCache.get(sid);
+    let mins = 0;
+    let chId = '';
+    if (sid === 'main') {
+      mins = Number(mainCfg.auto_afk_mins || 0);
+      chId = String(mainCfg.auto_afk_channel_id || '').trim();
+    } else {
+      const srv = store.getServer(sid);
+      mins = Number(srv?.auto_afk_mins || 0);
+      chId = String(srv?.auto_afk_channel_id || '').trim();
+    }
+    const ch = (mins > 0 && chId) ? store.getChannelById(chId) : null;
+    const valid = ch && ch.kind === 'voice' && (ch.server_id || 'main') === sid;
+    const res = valid ? { mins, chId, ch } : null;
+    srvAfkCache.set(sid, res);
+    return res;
+  };
+
+  // Exempt active streamers and active stream watchers from Auto-AFK.
+  const activeMediaUsers = new Set();
+  for (const s of activeStreams.values()) {
+    activeMediaUsers.add(s.uid);
+    for (const wUid of s.watchers) activeMediaUsers.add(wUid);
+  }
+
   let movedAny = false;
   for (const c of clients.values()) {
-    if (!c.channelId || c.channelId === afkChId) continue;
-    if (c.speaking) continue;
+    if (!c.channelId) continue;
+    const srvId = c.voiceServerId || getChannelServerId(c.channelId);
+    const afk = getAfkCfg(srvId);
+    if (!afk || c.channelId === afk.chId) continue;
+    if (c.speaking || activeMediaUsers.has(c.uid)) continue;
+    const cutoff = now - afk.mins * 60_000;
     if ((c.lastActivityAt || c.connectedAt) > cutoff) continue;
-    handleVoiceLeave(c, true);
-    c.channelId = afkChId;
-    c.afk = true;
-    const peers = [...clients.values()].filter((p) => p.channelId === afkChId && p.uid !== c.uid);
-    sendVoiceJoinAndTopology(c, afkChId, peers);
-    c.conn.sendJson({ type: 'voice:auto_afk', channel_id: afkChId, channel_name: afkCh.name, idle_mins: afkMins });
+    enterVoiceChannel(c, afk.chId, {
+      serverId: srvId,
+      afk: true,
+      autoAfkPayload: { type: 'voice:auto_afk', channel_id: afk.chId, channel_name: afk.ch.name, idle_mins: afk.mins },
+      skipPresence: true,
+      skipReconcile: true,
+    });
     movedAny = true;
   }
-  if (movedAny) broadcast({ type: 'presence:update', online: presenceSnapshot() });
+  if (movedAny) {
+    reconcileAutoLobbies();
+    broadcastPresenceSoon();
+  }
 }, 60_000).unref?.();
 
-// Sample real VPS CPU, NIC TX Mbps, and MemAvailable every 5s for foolproof SFU load shedding.
+// Sample real VPS CPU, NIC TX Mbps, and MemAvailable every 5s for foolproof SFU load shedding
+// and expire natural voice timeouts (syncing LiveKit publish permissions).
 sampleSfuHealth({ allowWave: false });
 setInterval(() => {
   try { sampleSfuHealth({ allowWave: true }); } catch {}
+  try {
+    const now = Date.now();
+    let expiredAny = false;
+    for (const c of clients.values()) {
+      const tUntil = Number(c.timeoutUntil || 0);
+      if (tUntil > 0 && tUntil <= now) {
+        c.timeoutUntil = 0;
+        if (!c.serverMuted && !c.serverDeafened) {
+          c.conn.sendJson({
+            type: 'voice:mod_enforced',
+            server_muted: false,
+            server_deafened: false,
+            timeout_until: 0,
+            by_name: 'Server',
+          });
+          syncLiveKitParticipantPublish(c);
+          expiredAny = true;
+        }
+      }
+    }
+    if (expiredAny) broadcastPresenceSoon();
+  } catch {}
 }, 5_000).unref?.();
 
 // 60-second Health Snapshot Sampler for Constructor-only Statistics & Telemetry
 const healthSnapshotTimer = setInterval(() => {
   try {
     const shed = shedController.getState();
-    const m = readHostMetrics();
+    const m = shed.metrics || {};
     let voiceUsers = 0;
     for (const c of clients.values()) {
       if (c.channelId) voiceUsers++;
@@ -5899,9 +6334,20 @@ botEngine = createBotEngine({
 });
 
 function shutdown(signal) {
+  shuttingDown = true;
   console.log(`[DLP Voice Server] Shutting down (${signal})...`);
   if (_presenceTimer) { clearTimeout(_presenceTimer); _presenceTimer = null; }
+  clearInterval(telemetryFlushTimer);
   clearInterval(healthSnapshotTimer);
+  for (const timer of soloSfuTimers.values()) clearTimeout(timer);
+  soloSfuTimers.clear();
+  try { flushAllPendingTelemetry(); } catch {}
+  for (const c of clients.values()) {
+    if (c.voiceSessionId) {
+      try { store.closeVoiceSession(c.voiceSessionId, { disconnect_reason: 'server_restart' }); } catch {}
+      c.voiceSessionId = null;
+    }
+  }
   try { botEngine?.destroy(); } catch {}
   for (const conn of [...allSockets]) {
     try { conn.close(1001, 'Server shutting down'); } catch {}
@@ -5921,6 +6367,9 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 server.listen(PORT, HOST, () => {
   console.log(`[DLP Voice Server] Listening on http://127.0.0.1:${PORT} (WS: /ws)`);
   console.log(`[DLP Voice Server] SQLite DB: ${DB_PATH}`);
+  if (!(process.env.DLP_TURN_HOST || '').trim() || !(process.env.DLP_TURN_SECRET || '').trim()) {
+    console.warn('[DLP Voice Server] Warning: DLP_TURN_HOST / DLP_TURN_SECRET not configured; falling back to public STUN only.');
+  }
 });
 
 export { dmChannelKey };

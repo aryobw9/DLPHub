@@ -3,7 +3,7 @@
 // so voice hotkeys work even while Deadlock is focused in fullscreen.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 #[cfg(windows)]
 use tauri::Emitter;
 
@@ -22,8 +22,53 @@ static WHISPER_VK: AtomicI32 = AtomicI32::new(0);
 static MUTE_VK: AtomicI32 = AtomicI32::new(0);
 static DEAFEN_VK: AtomicI32 = AtomicI32::new(0);
 
+struct StopSignal {
+    flag: AtomicBool,
+    lock: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl StopSignal {
+    fn new() -> Self {
+        Self {
+            flag: AtomicBool::new(false),
+            lock: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn is_stopped(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    fn trigger(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        if let Ok(mut stopped) = self.lock.lock() {
+            *stopped = true;
+            self.cv.notify_all();
+        }
+    }
+
+    #[cfg(windows)]
+    fn wake(&self) {
+        if let Ok(_guard) = self.lock.lock() {
+            self.cv.notify_all();
+        }
+    }
+
+    #[cfg(windows)]
+    fn wait_idle(&self, timeout: std::time::Duration) {
+        if let Ok(guard) = self.lock.lock() {
+            let _ = self.cv.wait_timeout_while(guard, timeout, |stopped| !*stopped);
+        } else {
+            std::thread::sleep(timeout);
+        }
+    }
+}
+
 struct PttWorker {
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopSignal>,
     handle: std::thread::JoinHandle<()>,
 }
 
@@ -38,7 +83,7 @@ pub fn stop_ptt_listener() {
 
     let worker = PTT_WORKER.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(w) = worker {
-        w.stop.store(true, Ordering::SeqCst);
+        w.stop.trigger();
         let _ = w.handle.join();
     }
 }
@@ -74,7 +119,7 @@ impl TrackedKey {
         self.last_pressed = false;
     }
 
-    fn poll(&mut self, app: &tauri::AppHandle, is_down: impl Fn(i32) -> bool) {
+    fn poll(&mut self, app: &tauri::AppHandle, get_state: impl Fn(i32) -> u16) {
         let vk_now = self.vk_atomic.load(Ordering::SeqCst);
         if vk_now != self.last_vk {
             self.release_if_pressed(app);
@@ -83,17 +128,19 @@ impl TrackedKey {
         if vk_now <= 0 {
             return;
         }
-        let pressed = is_down(vk_now);
+        let raw = get_state(vk_now);
+        let down = (raw & 0x8000) != 0;
         if self.is_hold {
-            if pressed != self.last_pressed {
-                self.last_pressed = pressed;
-                emit_action(app, self.action, pressed);
+            if down != self.last_pressed {
+                self.last_pressed = down;
+                emit_action(app, self.action, down);
             }
-        } else if pressed && !self.last_pressed {
-            self.last_pressed = true;
-            emit_action(app, self.action, true);
         } else {
-            self.last_pressed = pressed;
+            let was_pressed = (raw & 0x0001) != 0;
+            if !self.last_pressed && (down || was_pressed) {
+                emit_action(app, self.action, true);
+            }
+            self.last_pressed = down;
         }
     }
 }
@@ -104,18 +151,19 @@ fn ensure_listener_started(app: tauri::AppHandle) {
 
     let mut guard = PTT_WORKER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ref w) = *guard {
-        if !w.stop.load(Ordering::SeqCst) && !w.handle.is_finished() {
+        if !w.stop.is_stopped() && !w.handle.is_finished() {
+            w.stop.wake();
             return;
         }
     }
     if let Some(old) = guard.take() {
-        old.stop.store(true, Ordering::SeqCst);
         drop(guard);
+        old.stop.trigger();
         let _ = old.handle.join();
         guard = PTT_WORKER.lock().unwrap_or_else(|e| e.into_inner());
     }
 
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(StopSignal::new());
     let stop_thread = stop.clone();
 
     let spawned = std::thread::Builder::new()
@@ -160,7 +208,7 @@ fn ensure_listener_started(app: tauri::AppHandle) {
             ];
 
             loop {
-                if stop_thread.load(Ordering::SeqCst) {
+                if stop_thread.is_stopped() {
                     for key in &mut keys {
                         key.release_if_pressed(&app);
                     }
@@ -173,18 +221,15 @@ fn ensure_listener_started(app: tauri::AppHandle) {
                         key.release_if_pressed(&app);
                         key.last_vk = 0;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    stop_thread.wait_idle(std::time::Duration::from_millis(200));
                     continue;
                 }
 
                 for key in &mut keys {
-                    key.poll(&app, |vk| {
-                        let state = unsafe { GetAsyncKeyState(vk) };
-                        (state as u16 & 0x8000) != 0
-                    });
+                    key.poll(&app, |vk| unsafe { GetAsyncKeyState(vk) } as u16);
                 }
 
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                std::thread::sleep(std::time::Duration::from_millis(8));
             }
         });
 

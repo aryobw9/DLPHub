@@ -304,13 +304,24 @@
 			return this.storage.length - this.availableSamples;
 		}
 		push(source) {
-			if (source.length > this.availableWrite()) throw new Error("AudioWorklet ring buffer overflow.");
-			let remaining = source.length;
+			const len = source.length;
+			if (len === 0) return;
+			const cap = this.storage.length;
+			let src = source;
+			if (len > cap) {
+				src = source.subarray(len - cap);
+			}
+			const overflow = src.length - this.availableWrite();
+			if (overflow > 0) {
+				this.readIndex = (this.readIndex + overflow) % cap;
+				this.availableSamples -= overflow;
+			}
+			let remaining = src.length;
 			let sourceOffset = 0;
 			while (remaining > 0) {
-				const chunk = Math.min(remaining, this.storage.length - this.writeIndex);
-				this.storage.set(source.subarray(sourceOffset, sourceOffset + chunk), this.writeIndex);
-				this.writeIndex = (this.writeIndex + chunk) % this.storage.length;
+				const chunk = Math.min(remaining, cap - this.writeIndex);
+				this.storage.set(src.subarray(sourceOffset, sourceOffset + chunk), this.writeIndex);
+				this.writeIndex = (this.writeIndex + chunk) % cap;
 				this.availableSamples += chunk;
 				remaining -= chunk;
 				sourceOffset += chunk;
@@ -352,13 +363,31 @@
 	var PauseGate = class {
 		options;
 		queue = [];
+		writeIndex = 0;
+		readIndex = 0;
+		queued = 0;
+		frameLen = 0;
+		silence = new Float32Array(0);
 		gainDb = 0;
 		hangover = 0;
 		speechRun = 0;
 		floorDb;
-		inputLevelsDb = [];
+		inputLevelsDb = new Float64Array(INPUT_HISTORY_FRAMES);
+		inputHistCount = 0;
+		inputHistIdx = 0;
 		constructor(options) {
 			this.options = options;
+		}
+		_ensureBuffers(len) {
+			if (this.frameLen === len) return;
+			this.frameLen = len;
+			const cap = Math.max(1, this.options.lookaheadFrames) + 1;
+			this.queue = new Array(cap);
+			for (let i = 0; i < cap; i++) this.queue[i] = new Float32Array(len);
+			this.silence = new Float32Array(len);
+			this.writeIndex = 0;
+			this.readIndex = 0;
+			this.queued = 0;
 		}
 		/**
 		* Takes one denoised frame and the input frame the denoiser was just given, and returns the gated frame from
@@ -366,19 +395,38 @@
 		*/
 		process(frame, input) {
 			const { extraAttenuationDb, lookaheadFrames, hangoverFrames, releaseDbPerFrame, speechAboveFloorDb, maxSpeechAttenuationDb } = this.options;
+			this._ensureBuffers(frame.length);
 			const levelDb = levelOf(frame);
-			this.inputLevelsDb.push(levelOf(input));
-			if (this.inputLevelsDb.length > INPUT_HISTORY_FRAMES) this.inputLevelsDb.shift();
-			const keptByDenoiser = levelDb - Math.max(...this.inputLevelsDb) > -maxSpeechAttenuationDb;
+			this.inputLevelsDb[this.inputHistIdx] = levelOf(input);
+			this.inputHistIdx = (this.inputHistIdx + 1) % INPUT_HISTORY_FRAMES;
+			if (this.inputHistCount < INPUT_HISTORY_FRAMES) this.inputHistCount++;
+			let maxInDb = -Infinity;
+			for (let i = 0; i < this.inputHistCount; i++) {
+				const v = this.inputLevelsDb[i];
+				if (v > maxInDb) maxInDb = v;
+			}
+			const keptByDenoiser = levelDb - maxInDb > -maxSpeechAttenuationDb;
 			if (levelDb > DIGITAL_SILENCE_DB) {
 				this.floorDb = Math.min(levelDb, (this.floorDb ?? levelDb) + .1);
 				const speech = levelDb > this.floorDb + speechAboveFloorDb && keptByDenoiser;
 				this.speechRun = speech ? this.speechRun + 1 : 0;
 				if (this.speechRun >= (this.options.minSpeechFrames ?? 1)) this.hangover = lookaheadFrames + hangoverFrames;
 			} else this.speechRun = 0;
-			this.queue.push(frame.slice());
-			if (this.queue.length <= lookaheadFrames) return new Float32Array(frame.length);
-			const delayed = this.queue.shift();
+			const cap = this.queue.length;
+			const slot = this.queue[this.writeIndex];
+			for (let i = 0; i < frame.length; i++) {
+				const s = frame[i];
+				slot[i] = Number.isFinite(s) ? s : 0.0;
+			}
+			this.writeIndex = (this.writeIndex + 1) % cap;
+			this.queued++;
+			if (this.queued <= lookaheadFrames) {
+				this.silence.fill(0);
+				return this.silence;
+			}
+			const delayed = this.queue[this.readIndex];
+			this.readIndex = (this.readIndex + 1) % cap;
+			this.queued--;
 			const fromDb = this.gainDb;
 			if (this.hangover > 0) {
 				this.hangover--;
@@ -386,14 +434,18 @@
 			} else this.gainDb = Math.max(-extraAttenuationDb, this.gainDb - releaseDbPerFrame);
 			for (let i = 0; i < delayed.length; i++) {
 				const db = fromDb + (this.gainDb - fromDb) * i / delayed.length;
-				delayed[i] *= 10 ** (db / 20);
+				const y = delayed[i] * 10 ** (db / 20);
+				delayed[i] = Number.isFinite(y) ? y : 0.0;
 			}
 			return delayed;
 		}
 	};
 	function levelOf(frame) {
 		let energy = 0;
-		for (const sample of frame) energy += sample * sample;
+		for (let i = 0; i < frame.length; i++) {
+			const s = Number.isFinite(frame[i]) ? frame[i] : 0.0;
+			energy += s * s;
+		}
 		return 10 * Math.log10(energy / frame.length + 1e-12);
 	}
 	//#endregion
@@ -454,25 +506,42 @@
 		windowFrames;
 		frameDurationMs;
 		maxLoad;
+		coarseTimer;
+		warmupRemaining = 20;
 		framesInWindow = 0;
 		busyMs = 0;
+		smoothedLoad = 0;
+		hasWindow = false;
 		overloadedWindows = 0;
 		reported = false;
-		constructor(windowFrames, frameDurationMs, maxLoad) {
-			this.windowFrames = windowFrames;
+		constructor(windowFrames, frameDurationMs, maxLoad, coarseTimer = false) {
+			this.windowFrames = coarseTimer ? Math.max(windowFrames, 400) : windowFrames;
 			this.frameDurationMs = frameDurationMs;
 			this.maxLoad = maxLoad;
+			this.coarseTimer = coarseTimer;
 		}
 		/** Records one frame; returns the load of the window when this frame triggers the report, undefined otherwise. */
 		record(elapsedMs) {
-			this.busyMs += elapsedMs;
+			if (this.warmupRemaining > 0) {
+				this.warmupRemaining--;
+				return;
+			}
+			const safeMs = Number.isFinite(elapsedMs) && elapsedMs > 0 ? elapsedMs : 0;
+			this.busyMs += safeMs;
 			this.framesInWindow++;
 			if (this.framesInWindow < this.windowFrames) return;
-			const load = this.busyMs / (this.windowFrames * this.frameDurationMs);
+			const rawLoad = this.busyMs / (this.windowFrames * this.frameDurationMs);
 			this.framesInWindow = 0;
 			this.busyMs = 0;
+			// Smooth coarse 1 ms Date.now() measurements to prevent boundary rounding false positives
+			const load = this.coarseTimer
+				? (this.hasWindow ? (this.smoothedLoad * 0.5 + rawLoad * 0.5) : rawLoad)
+				: rawLoad;
+			this.smoothedLoad = load;
+			this.hasWindow = true;
+			const requiredWindows = this.coarseTimer ? 3 : 2;
 			this.overloadedWindows = load > this.maxLoad ? this.overloadedWindows + 1 : 0;
-			if (this.overloadedWindows >= 2 && !this.reported) {
+			if (this.overloadedWindows >= requiredWindows && !this.reported) {
 				this.reported = true;
 				return load;
 			}
@@ -532,13 +601,36 @@
 	//#endregion
 	//#region src/deepfilternet-worklet-processor.ts
 	var RING_BUFFER_CAPACITY = 4096;
-	var now = typeof performance !== "undefined" && typeof performance.now === "function" ? () => performance.now() : () => Date.now();
+	var hasHighResTimer = typeof performance !== "undefined" && typeof performance.now === "function";
+	var now = hasHighResTimer ? () => performance.now() : () => Date.now();
+	// df_bg.wasm exports df_create() returning a raw Box<DFState> pointer without a
+	// matching df_free export (__wbg_dfstate_free expects a wasm-bindgen RefCell wrapper
+	// and throws/traps on raw pointers). Cache the live DFState singleton at module scope
+	// so switching channels/mics reuses it cleanly with 0 MB leaked.
+	var cachedDfState = void 0;
+	var cachedDfFrameSamples = 0;
+	var cachedDfAttenLim = null;
+	var cachedDfPoisoned = false;
+	var cachedZeroFrame = new Float32Array(0);
 	var DeepFilterNetProcessor = class extends AudioWorkletProcessor {
 		bypassUntilReady;
 		state;
 		disposed = false;
 		frameSamples = 0;
 		frame = new Float32Array(0);
+		sanitizedInput = new Float32Array(128);
+		telemetry = false;
+		vadOnly = false;
+		nrDbSmooth = 0.0;
+		speechProb = 0.0;
+		statsFrameCount = 0;
+		statsMsg = {
+			type: "dsp_stats",
+			reductionDb: 0.0,
+			vadProb: 0.0,
+			speechProb: 0.0,
+			transientActive: false
+		};
 		pauseGate;
 		postGain;
 		loadMonitor;
@@ -549,18 +641,52 @@
 			super();
 			const processorOptions = options.processorOptions;
 			this.bypassUntilReady = processorOptions.bypassUntilReady;
+			if (typeof processorOptions.telemetry === "boolean") this.telemetry = processorOptions.telemetry;
+			if (typeof processorOptions.vadOnly === "boolean") this.vadOnly = processorOptions.vadOnly;
 			this.port.onmessage = (event) => {
-				if (event.data.type === "dispose") this.dispose();
+				const data = event && event.data;
+				if (!data || typeof data !== "object") return;
+				if (data.type === "dispose") {
+					this.dispose();
+				} else if (data.type === "params") {
+					if (typeof data.telemetry === "boolean") this.telemetry = data.telemetry;
+					if (typeof data.vadOnly === "boolean") this.vadOnly = data.vadOnly;
+					if (typeof data.speechAttenuationDb === "number" && Number.isFinite(data.speechAttenuationDb) && this.state !== void 0 && wasm && typeof wasm.df_set_atten_lim === "function") {
+						try {
+							wasm.df_set_atten_lim(this.state, data.speechAttenuationDb);
+							cachedDfAttenLim = data.speechAttenuationDb;
+						} catch {}
+					}
+				}
 			};
 			try {
 				if (sampleRate !== 48e3) throw new Error(`DeepFilterNet3 needs a ${DEEPFILTERNET_SAMPLE_RATE} Hz AudioContext, got ${sampleRate} Hz.`);
 				initSync({ module: processorOptions.wasmModule });
-				this.state = df_create(new Uint8Array(processorOptions.modelBytes), processorOptions.speechAttenuationDb);
-				this.frameSamples = df_get_frame_length(this.state);
+				const attenDb = Number.isFinite(processorOptions.speechAttenuationDb) ? processorOptions.speechAttenuationDb : 100;
+				if (cachedDfState !== void 0 && !cachedDfPoisoned) {
+					this.state = cachedDfState;
+					this.frameSamples = cachedDfFrameSamples;
+					if (typeof wasm.df_set_atten_lim === "function" && cachedDfAttenLim !== attenDb) {
+						try {
+							wasm.df_set_atten_lim(this.state, attenDb);
+							cachedDfAttenLim = attenDb;
+						} catch {}
+					}
+					// Flush STFT overlap history with 2 silent frames so stale tail audio does not bleed across sessions
+					if (cachedZeroFrame.length !== this.frameSamples) cachedZeroFrame = new Float32Array(this.frameSamples);
+					for (let f = 0; f < 2; f++) df_process_frame(this.state, cachedZeroFrame);
+				} else {
+					this.state = df_create(new Uint8Array(processorOptions.modelBytes), attenDb);
+					this.frameSamples = df_get_frame_length(this.state);
+					cachedDfState = this.state;
+					cachedDfFrameSamples = this.frameSamples;
+					cachedDfAttenLim = attenDb;
+					cachedDfPoisoned = false;
+				}
 				this.frame = new Float32Array(this.frameSamples);
 				if (processorOptions.pauseGate) this.pauseGate = new PauseGate(processorOptions.pauseGate);
 				if (processorOptions.postGain) this.postGain = new PostGain(processorOptions.postGain);
-				if (processorOptions.maxLoad > 0) this.loadMonitor = new LoadMonitor(200, this.frameSamples / sampleRate * 1e3, processorOptions.maxLoad);
+				if (processorOptions.maxLoad > 0) this.loadMonitor = new LoadMonitor(200, this.frameSamples / sampleRate * 1e3, processorOptions.maxLoad, !hasHighResTimer);
 				if (processorOptions.loadReportAfterMs > 0) this.loadSampler = new LoadSampler(200, this.frameSamples / sampleRate * 1e3, Math.max(1, Math.round(processorOptions.loadReportAfterMs / 2e3)));
 				const ready = {
 					type: "ready",
@@ -586,19 +712,81 @@
 				return true;
 			}
 			if (this.state === void 0) {
-				if (this.bypassUntilReady) output.set(input.subarray(0, output.length));
-				else output.fill(0);
+				if (this.bypassUntilReady) {
+					const len = Math.min(input.length, output.length);
+					for (let i = 0; i < len; i++) {
+						const s = input[i];
+						output[i] = Number.isFinite(s) ? s : 0.0;
+					}
+					if (len < output.length) output.fill(0, len);
+				} else output.fill(0);
 				mirrorStereo();
 				return true;
 			}
 			try {
-				this.inputRing.push(input);
+				// Sanitize every input sample before entering inputRing/WASM so NaN/Inf can never poison DFState
+				if (input.length > this.sanitizedInput.length) this.sanitizedInput = new Float32Array(input.length);
+				const san = this.sanitizedInput;
+				for (let i = 0; i < input.length; i++) {
+					const s = input[i];
+					san[i] = Number.isFinite(s) ? s : 0.0;
+				}
+				this.inputRing.push(san.subarray(0, input.length));
 				while (this.inputRing.availableRead() >= this.frameSamples) {
 					this.inputRing.pullInto(this.frame);
 					const startedAt = now();
 					const denoised = df_process_frame(this.state, this.frame);
+					let denNonFinite = false;
+					for (let i = 0; i < denoised.length; i++) {
+						if (!Number.isFinite(denoised[i])) {
+							denoised[i] = 0.0;
+							denNonFinite = true;
+						}
+					}
+					if (denNonFinite) cachedDfPoisoned = true;
+					if (this.telemetry || this.vadOnly) {
+						let inSq = 0.0;
+						let outSq = 0.0;
+						const fLen = this.frameSamples;
+						for (let i = 0; i < fLen; i++) {
+							const xi = this.frame[i];
+							const yi = denoised[i];
+							inSq += xi * xi;
+							outSq += yi * yi;
+						}
+						const inRms = Math.sqrt(inSq / fLen);
+						const outRms = Math.sqrt(outSq / fLen);
+						if (inSq > 1e-8) {
+							const drop = Math.max(0, Math.min(48, -10 * Math.log10(Math.max(1e-10, outSq) / inSq)));
+							this.nrDbSmooth += (drop - this.nrDbSmooth) * 0.25;
+						} else {
+							this.nrDbSmooth *= 0.92;
+						}
+						const speechEnergy = Math.max(0, Math.min(1, (outRms - 0.002) / 0.025));
+						const retention = inRms > 0.003 ? Math.max(0, Math.min(1, outRms / inRms)) : 0.0;
+						const rawSpeech = Math.max(0, Math.min(1, speechEnergy * (0.4 + 0.6 * retention)));
+						this.speechProb += (rawSpeech > this.speechProb ? 0.35 : 0.14) * (rawSpeech - this.speechProb);
+						this.statsFrameCount++;
+						// 8 frames * 10 ms = 80 ms (~12.5 Hz)
+						if (this.statsFrameCount >= 8) {
+							this.statsFrameCount = 0;
+							const sp = Math.round(this.speechProb * 100) / 100;
+							const msg = this.statsMsg;
+							msg.reductionDb = Math.round(this.nrDbSmooth * 10) / 10;
+							msg.vadProb = sp;
+							msg.speechProb = sp;
+							msg.transientActive = false;
+							this.port.postMessage(msg);
+						}
+					} else {
+						this.statsFrameCount = 0;
+					}
 					const gated = this.pauseGate ? this.pauseGate.process(denoised, this.frame) : denoised;
-					this.outputRing.push(this.postGain ? this.postGain.process(gated) : gated);
+					const processed = this.postGain ? this.postGain.process(gated) : gated;
+					for (let i = 0; i < processed.length; i++) {
+						if (!Number.isFinite(processed[i])) processed[i] = 0.0;
+					}
+					this.outputRing.push(processed);
 					const elapsedMs = now() - startedAt;
 					const overloadLoad = this.loadMonitor?.record(elapsedMs);
 					const loadReport = this.loadSampler?.record(elapsedMs);
@@ -618,33 +806,43 @@
 					}
 				}
 				if (!this.outputRing.pullInto(output)) output.fill(0);
+				else {
+					for (let i = 0; i < output.length; i++) {
+						if (!Number.isFinite(output[i])) output[i] = 0.0;
+					}
+				}
 				mirrorStereo();
 			} catch (error) {
 				this.fail(error);
-				if (this.bypassUntilReady) output.set(input.subarray(0, output.length));
-				else output.fill(0);
+				if (this.bypassUntilReady) {
+					const len = Math.min(input.length, output.length);
+					for (let i = 0; i < len; i++) {
+						const s = input[i];
+						output[i] = Number.isFinite(s) ? s : 0.0;
+					}
+					if (len < output.length) output.fill(0, len);
+				} else output.fill(0);
 				mirrorStereo();
 			}
 			return true;
 		}
 		dispose() {
 			this.disposed = true;
-			const ptr = this.state;
+			// Do NOT call wasm.__wbg_dfstate_free on df_create()'s raw Box<DFState> pointer:
+			// it throws/traps. Keep cachedDfState alive at module scope for 0 MB leak reuse.
 			this.state = void 0;
-			if (ptr && wasm && typeof wasm.__wbg_dfstate_free === "function") {
-				try { wasm.__wbg_dfstate_free(ptr, 0); } catch {}
-			}
+			this.inputRing.clear();
+			this.outputRing.clear();
 		}
 		fail(error) {
-			const ptr = this.state;
 			this.state = void 0;
-			if (ptr && wasm && typeof wasm.__wbg_dfstate_free === "function") {
-				try { wasm.__wbg_dfstate_free(ptr, 0); } catch {}
-			}
+			this.inputRing.clear();
+			this.outputRing.clear();
 			const message = {
 				type: "error",
 				message: error instanceof Error ? error.message : String(error)
 			};
+			if (error instanceof WebAssembly.RuntimeError) cachedDfPoisoned = true;
 			this.port.postMessage(message);
 		}
 	};
