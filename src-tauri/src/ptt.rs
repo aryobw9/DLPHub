@@ -136,8 +136,8 @@ impl TrackedKey {
                 emit_action(app, self.action, down);
             }
         } else {
-            let was_pressed = (raw & 0x0001) != 0;
-            if !self.last_pressed && (down || was_pressed) {
+            // Rely on current-state bit only; LSB (0x0001) can be stale after binding or idle sleep.
+            if down && !self.last_pressed {
                 emit_action(app, self.action, true);
             }
             self.last_pressed = down;

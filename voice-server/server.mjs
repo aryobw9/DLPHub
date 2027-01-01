@@ -1208,6 +1208,7 @@ function enterVoiceChannel(client, chId, opts = {}) {
   handleVoiceLeave(client, true, {
     skipReconcile: true,
     skipPresence: true,
+    skipModReset: true,
     disconnectReason: opts.leaveReason,
   });
 
@@ -2402,15 +2403,17 @@ function handleVoiceLeave(client, notify = true, opts = {}) {
     removeLiveKitParticipant(prev, client.uid);
   }
   // Reset moderation flags back to global-only after leaving a server's voice channel.
-  const mod = syncEffectiveVoiceMod(client, null);
-  if (notify && mod.changed && !shuttingDown) {
-    client.conn.sendJson({
-      type: 'voice:mod_enforced',
-      server_muted: mod.serverMuted,
-      server_deafened: mod.serverDeafened,
-      timeout_until: mod.timeoutUntil,
-      by_name: 'Server',
-    });
+  if (!opts.skipModReset) {
+    const mod = syncEffectiveVoiceMod(client, null);
+    if (notify && mod.changed && !shuttingDown) {
+      client.conn.sendJson({
+        type: 'voice:mod_enforced',
+        server_muted: mod.serverMuted,
+        server_deafened: mod.serverDeafened,
+        timeout_until: mod.timeoutUntil,
+        by_name: 'Server',
+      });
+    }
   }
   const remainingMembers = [...clients.values()].filter((c) => c.channelId === prev);
   const remaining = remainingMembers.length;
@@ -3550,7 +3553,7 @@ function handleClientMessage(client, rawText) {
     case 'rtc:answer':
     case 'rtc:ice': {
       if (clients.get(client.uid) !== client) return;
-      if (!checkSlidingRateLimit(rtcSignalRateMap, client.uid, 60, 5_000)) return;
+      if (!checkSlidingRateLimit(rtcSignalRateMap, client.uid, 200, 5_000)) return;
       const target = clients.get(String(msg.target_uid || ''));
       if (!target) return;
       if (msg.whisper === true) {
@@ -5236,7 +5239,7 @@ function handleClientMessage(client, rawText) {
     case 'screen:answer':
     case 'screen:ice': {
       if (clients.get(client.uid) !== client) return;
-      if (!checkSlidingRateLimit(screenSignalRateMap, client.uid, 60, 5_000)) return;
+      if (!checkSlidingRateLimit(screenSignalRateMap, client.uid, 200, 5_000)) return;
       const toUid = String(msg.to_uid || msg.target_uid || '');
       if (!toUid) return;
       const target = clients.get(toUid);
