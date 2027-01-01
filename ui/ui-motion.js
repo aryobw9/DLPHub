@@ -10,6 +10,7 @@
   'use strict';
 
   const STORAGE_KEY = 'dlp.ui.motion';
+  const XMAS_STORAGE_KEY = 'dlp.ui.xmas';
   const REDUCED_MQ = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
 
   function resolveInitialMode() {
@@ -20,12 +21,26 @@
     return REDUCED_MQ && REDUCED_MQ.matches ? 'reduced' : 'full';
   }
 
+  function resolveInitialXmas() {
+    try {
+      const saved = localStorage.getItem(XMAS_STORAGE_KEY);
+      if (saved === 'off' || saved === 'whisper' || saved === 'cozy') return saved;
+    } catch (_) {}
+    return 'cozy';
+  }
+
   let motionMode = resolveInitialMode();
+  let xmasMode = resolveInitialXmas();
   let windowPaused = false;
 
   function syncRootAttrs() {
     const root = document.documentElement;
     if (root.dataset.motion !== motionMode) root.dataset.motion = motionMode;
+    if (xmasMode === 'off') {
+      if (root.dataset.xmas) delete root.dataset.xmas;
+    } else if (root.dataset.xmas !== xmasMode) {
+      root.dataset.xmas = xmasMode;
+    }
     if (windowPaused) {
       if (root.dataset.motionPaused !== '1') root.dataset.motionPaused = '1';
     } else if (root.dataset.motionPaused) {
@@ -36,9 +51,15 @@
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', active ? 'true' : 'false');
     });
+    document.querySelectorAll('[data-xmas-opt]').forEach((btn) => {
+      const active = btn.getAttribute('data-xmas-opt') === xmasMode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
     if (!windowPaused && motionMode === 'full') {
       window.DLP_BANNER_FX?.ensureLoop?.();
     }
+    syncXmasFx();
   }
 
   function isMotionActive() {
@@ -48,6 +69,12 @@
   function setMode(next) {
     motionMode = next === 'reduced' ? 'reduced' : 'full';
     try { localStorage.setItem(STORAGE_KEY, motionMode); } catch (_) {}
+    syncRootAttrs();
+  }
+
+  function setXmasMode(next) {
+    xmasMode = next === 'off' || next === 'whisper' ? next : 'cozy';
+    try { localStorage.setItem(XMAS_STORAGE_KEY, xmasMode); } catch (_) {}
     syncRootAttrs();
   }
 
@@ -181,70 +208,7 @@
     }
   }
 
-  // ---- 2. Lightweight Cached-Rect Pointer Sheen (Small Cards Only, GPU translate3d) ----
-  const SPOTLIGHT_SEL = '.lvl-card, .cluster-card, .theme-card';
-  let activeSpotEl = null;
-  let activeSpotRect = null;
-  let spotGlowEl = null;
-  let ptrRaf = 0;
-  let lastPtrX = 0;
-  let lastPtrY = 0;
-
-  function ensureSpotGlow(card) {
-    if (!spotGlowEl) {
-      spotGlowEl = document.createElement('span');
-      spotGlowEl.className = 'motion-spot-glow';
-      spotGlowEl.setAttribute('aria-hidden', 'true');
-    }
-    if (spotGlowEl.parentNode !== card) card.appendChild(spotGlowEl);
-    return spotGlowEl;
-  }
-
-  function clearSpot() {
-    if (activeSpotEl) {
-      activeSpotEl.classList.remove('is-spot-hover');
-      activeSpotEl = null;
-      activeSpotRect = null;
-    }
-    if (spotGlowEl && spotGlowEl.parentNode) {
-      spotGlowEl.parentNode.removeChild(spotGlowEl);
-    }
-  }
-
-  function applySpotlight() {
-    ptrRaf = 0;
-    if (!activeSpotEl || !activeSpotRect || !isMotionActive()) return;
-    const x = lastPtrX - activeSpotRect.left;
-    const y = lastPtrY - activeSpotRect.top;
-    const glow = ensureSpotGlow(activeSpotEl);
-    glow.style.transform = `translate3d(${(x - 110).toFixed(1)}px, ${(y - 110).toFixed(1)}px, 0)`;
-  }
-
-  document.addEventListener('pointermove', (e) => {
-    if (!isMotionActive() || e.pointerType === 'touch') return;
-    const card = e.target && e.target.closest ? e.target.closest(SPOTLIGHT_SEL) : null;
-    if (card !== activeSpotEl) {
-      clearSpot();
-      if (card) {
-        activeSpotEl = card;
-        activeSpotRect = card.getBoundingClientRect();
-        card.classList.add('is-spot-hover');
-        ensureSpotGlow(card);
-      }
-    }
-    if (!activeSpotEl) return;
-    lastPtrX = e.clientX;
-    lastPtrY = e.clientY;
-    if (!ptrRaf) ptrRaf = requestAnimationFrame(applySpotlight);
-  }, { passive: true });
-
-  window.addEventListener('scroll', () => {
-    if (activeSpotEl) activeSpotRect = activeSpotEl.getBoundingClientRect();
-  }, { passive: true, capture: true });
-
-  document.addEventListener('pointerleave', clearSpot, true);
-
-  // ---- 3. Number Ticker / CountUp (Metrics Only — Never Sliders) ----
+  // ---- 2. Number Ticker / CountUp (Metrics Only — Never Sliders) ----
   const tickerState = new WeakMap();
   const NUM_RE = /^([^\d-]*)(-?\d+(?:\.\d+)?)(.*)$/;
 
@@ -308,14 +272,154 @@
     mo.observe(el, { characterData: true, childList: true, subtree: true });
   }
 
-  // ---- 4. Init ----
+  // ---- 4. Subtle Christmas Canvas FX (Single Low-CPU Canvas: Snowfall + ClickSpark) ----
+  let xmasCanvas = null;
+  let xmasCtx = null;
+  let xmasFlakes = [];
+  let xmasSparks = [];
+  let xmasTimer = 0;
+  let xmasResizeTimer = 0;
+
+  function sizeXmasCanvas() {
+    if (!xmasCanvas) return;
+    xmasCanvas.width = Math.max(1, Math.floor(window.innerWidth));
+    xmasCanvas.height = Math.max(1, Math.floor(window.innerHeight));
+  }
+
+  function stopXmasLoop() {
+    if (xmasTimer) { clearTimeout(xmasTimer); xmasTimer = 0; }
+  }
+
+  function teardownXmasCanvas() {
+    stopXmasLoop();
+    xmasSparks = [];
+    if (xmasCanvas) { xmasCanvas.remove(); xmasCanvas = null; xmasCtx = null; }
+  }
+
+  function ensureXmasCanvas() {
+    if (!document.body) return false;
+    try {
+      if (!xmasCanvas) {
+        xmasCanvas = document.createElement('canvas');
+        xmasCanvas.id = 'xmas-fx-canvas';
+        xmasCanvas.setAttribute('aria-hidden', 'true');
+        document.body.appendChild(xmasCanvas);
+        xmasCtx = xmasCanvas.getContext('2d');
+      }
+      sizeXmasCanvas();
+      if (!xmasFlakes.length) {
+        const count = window.innerWidth < 768 ? 14 : 24;
+        for (let i = 0; i < count; i++) {
+          xmasFlakes.push({
+            x: Math.random() * window.innerWidth,
+            y: Math.random() * window.innerHeight,
+            r: Math.random() * 1.5 + 0.75,
+            vy: Math.random() * 0.65 + 0.35,
+            vx: (Math.random() - 0.5) * 0.3,
+            ph: Math.random() * Math.PI * 2,
+            a: Math.random() * 0.32 + 0.16,
+          });
+        }
+      }
+      return Boolean(xmasCtx);
+    } catch (_) {
+      teardownXmasCanvas();
+      return false;
+    }
+  }
+
+  function xmasTick() {
+    xmasTimer = 0;
+    if (xmasMode !== 'cozy' || !isMotionActive() || !xmasCtx || !xmasCanvas) return;
+    const w = xmasCanvas.width;
+    const h = xmasCanvas.height;
+    const now = performance.now();
+
+    xmasCtx.clearRect(0, 0, w, h);
+
+    for (let i = 0; i < xmasFlakes.length; i++) {
+      const f = xmasFlakes[i];
+      f.ph += 0.025;
+      f.y += f.vy;
+      f.x += f.vx + Math.sin(f.ph) * 0.3;
+      if (f.y > h + 4) { f.y = -4; f.x = Math.random() * w; }
+      if (f.x > w + 4) f.x = -4;
+      if (f.x < -4) f.x = w + 4;
+      xmasCtx.beginPath();
+      xmasCtx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+      xmasCtx.fillStyle = `rgba(224, 242, 254, ${f.a.toFixed(2)})`;
+      xmasCtx.fill();
+    }
+
+    if (xmasSparks.length) {
+      for (let i = xmasSparks.length - 1; i >= 0; i--) {
+        const sp = xmasSparks[i];
+        const p = (now - sp.t0) / sp.dur;
+        if (p >= 1) { xmasSparks.splice(i, 1); continue; }
+        const ease = 1 - Math.pow(1 - p, 3);
+        const r1 = ease * sp.dist;
+        const r2 = r1 + (1 - ease) * 7;
+        xmasCtx.strokeStyle = sp.color;
+        xmasCtx.globalAlpha = 1 - p;
+        xmasCtx.lineWidth = 1.5;
+        xmasCtx.lineCap = 'round';
+        xmasCtx.beginPath();
+        xmasCtx.moveTo(sp.cx + Math.cos(sp.ang) * r1, sp.cy + Math.sin(sp.ang) * r1);
+        xmasCtx.lineTo(sp.cx + Math.cos(sp.ang) * r2, sp.cy + Math.sin(sp.ang) * r2);
+        xmasCtx.stroke();
+      }
+      xmasCtx.globalAlpha = 1;
+    }
+
+    // 25fps cap for snow; faster tick only while click sparks are active
+    xmasTimer = setTimeout(xmasTick, xmasSparks.length ? 16 : 40);
+  }
+
+  function syncXmasFx() {
+    if (xmasMode !== 'cozy' || motionMode === 'reduced') {
+      teardownXmasCanvas();
+      return;
+    }
+    if (!isMotionActive()) {
+      stopXmasLoop();
+      return;
+    }
+    if (ensureXmasCanvas() && !xmasTimer) {
+      xmasTimer = setTimeout(xmasTick, 40);
+    }
+  }
+
+  window.addEventListener('resize', () => {
+    if (!xmasCanvas) return;
+    clearTimeout(xmasResizeTimer);
+    xmasResizeTimer = setTimeout(sizeXmasCanvas, 150);
+  }, { passive: true });
+
+  // ---- 5. Init ----
   function init() {
     syncRootAttrs();
     initGlideContainers();
 
     document.addEventListener('click', (e) => {
       const optBtn = e.target && e.target.closest ? e.target.closest('[data-motion-opt]') : null;
-      if (optBtn) setMode(optBtn.getAttribute('data-motion-opt'));
+      if (optBtn) { setMode(optBtn.getAttribute('data-motion-opt')); return; }
+      const xmasBtn = e.target && e.target.closest ? e.target.closest('[data-xmas-opt]') : null;
+      if (xmasBtn) { setXmasMode(xmasBtn.getAttribute('data-xmas-opt')); return; }
+      if (xmasMode === 'cozy' && isMotionActive() && xmasCtx) {
+        const t0 = performance.now();
+        for (let i = 0; i < 6; i++) {
+          xmasSparks.push({
+            cx: e.clientX,
+            cy: e.clientY,
+            ang: (Math.PI * 2 * i) / 6 + Math.random() * 0.25,
+            dist: 15 + Math.random() * 9,
+            color: i % 2 === 0 ? '#bae6fd' : '#f5c96a',
+            t0,
+            dur: 380,
+          });
+        }
+        if (!xmasTimer) xmasTimer = setTimeout(xmasTick, 16);
+      }
     });
 
     ['online-count', 'lat-prog-pct'].forEach((id) => {
@@ -328,6 +432,8 @@
   window.DLP_MOTION = {
     getMode: () => motionMode,
     setMode,
+    getXmasMode: () => xmasMode,
+    setXmasMode,
     isActive: isMotionActive,
     countUp: countUpElement,
   };

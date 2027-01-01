@@ -8,6 +8,7 @@
 </head>
 <body>
   <div class="app" id="app-root">
+    <div class="xmas-aurora-wash" aria-hidden="true"></div>
     <div class="shell-body">
 
       <!-- Left Voice Sidebar: DeadlockPersian header + slim voice status + live TS3 channel tree -->
@@ -17,6 +18,7 @@
             <button type="button" id="btn-srv-switcher" class="srv-switcher-btn min-w-0" aria-haspopup="menu" aria-expanded="false" aria-controls="srv-switcher-menu" title="Switch server">
               <img id="srv-logo" class="srv-logo" src="assets/logo.png" alt="DeadlockPersian" width="20" height="20" />
               <span class="strong-md truncate" id="srv-name-lbl" dir="auto">DeadlockPersian</span>
+              <svg class="xmas-twinkle-star" width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2z"/></svg>
               <svg class="srv-switcher-chev" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
             </button>
             <div id="srv-switcher-menu" class="srv-switcher-menu hidden" role="menu" aria-label="Servers">
@@ -58,7 +60,18 @@
             <button type="button" class="btn btn-xs" id="btn-bulk-clear">Clear</button>
           </div>
         </div>
+        <div class="xmas-desk-shelf" aria-hidden="true">
+          <div class="xmas-desk-cluster">
+            <img class="xmas-desk-prop" src="assets/winter/winter-fir.webp" alt="" loading="lazy" decoding="async" />
+            <img class="xmas-desk-prop sm xmas-lantern" src="assets/winter/winter-lantern.webp" alt="" loading="lazy" decoding="async" />
+          </div>
+          <div class="xmas-desk-cluster">
+            <img class="xmas-desk-prop sm xmas-snowman" src="assets/winter/winter-snowman.webp" alt="" loading="lazy" decoding="async" />
+            <img class="xmas-desk-prop sm" src="assets/winter/winter-candy-canes.webp" alt="" loading="lazy" decoding="async" />
+          </div>
+        </div>
         <div id="voice-bar" class="vf-bar hidden">
+          <span class="xmas-vf-beam" aria-hidden="true"></span>
           <div class="vf-top">
             <div class="vf-info">
               <div class="vf-state-row">
@@ -121,6 +134,7 @@
         <!-- DEFAULT TAB: VOICE & CHAT (Multi-Tab Chat System!) -->
         <section id="pane-chat" class="tab-pane">
           <div class="chat-hdr-row">
+            <div class="xmas-garland-strip" aria-hidden="true"></div>
             <button type="button" class="ic-btn mob-back-btn" id="btn-mob-back" aria-label="Back to channels">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"/><path d="M12 19l-7-7 7-7"/></svg>
             </button>
@@ -1553,6 +1567,17 @@
                 <div class="seg-tabs" id="motion-mode-tabs" role="group" aria-label="UI Motion">
                   <button type="button" class="seg-tab active" data-motion-opt="full" aria-pressed="true">Full</button>
                   <button type="button" class="seg-tab" data-motion-opt="reduced" aria-pressed="false">Reduced</button>
+                </div>
+              </div>
+              <div class="prof-section-card row-between flex-wrap gap-md">
+                <div class="stack-xs">
+                  <strong class="strong-sm">Holiday Theme</strong>
+                  <div class="muted-xs">Subtle winter garland, desk ornaments, frost beam, and sparse snowfall.</div>
+                </div>
+                <div class="seg-tabs" id="xmas-mode-tabs" role="group" aria-label="Holiday Theme">
+                  <button type="button" class="seg-tab" data-xmas-opt="off" aria-pressed="false">Off</button>
+                  <button type="button" class="seg-tab" data-xmas-opt="whisper" aria-pressed="false">Whisper</button>
+                  <button type="button" class="seg-tab active" data-xmas-opt="cozy" aria-pressed="true">Cozy</button>
                 </div>
               </div>
             </div>

@@ -114,5 +114,15 @@ if (fs.existsSync(bannersSrc)) {
     }
   }
 }
+const winterSrc = path.join(UI_DIR, 'assets', 'winter');
+if (fs.existsSync(winterSrc)) {
+  const winterDst = path.join(DIST_WEB_DIR, 'assets', 'winter');
+  fs.mkdirSync(winterDst, { recursive: true });
+  for (const name of fs.readdirSync(winterSrc)) {
+    if (name.endsWith('.webp')) {
+      fs.copyFileSync(path.join(winterSrc, name), path.join(winterDst, name));
+    }
+  }
+}
 
 console.log(`Packed voice web client -> ${path.relative(ROOT, WEB_OUT_HTML)} and ${path.relative(ROOT, DIST_WEB_DIR)}/`);

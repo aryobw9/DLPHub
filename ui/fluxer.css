@@ -3200,6 +3200,7 @@ body.ss-overlay-body .ss-screen-toolbox { left: 8px; }
 
 /* Chat Header Action Rail & Toast Kinds */
 .chat-hdr-row {
+  position: relative;
   display: flex;
   align-items: stretch;
   justify-content: space-between;
@@ -4679,44 +4680,186 @@ html[data-motion="full"] .has-motion-pill > .fps-pill.active {
   transition: none !important;
 }
 
-/* 2. Lightweight GPU-Translated Pointer Sheen (Small Cards Only, Zero mask-composite) */
-.lvl-card,
-.cluster-card,
-.theme-card {
-  position: relative;
-  overflow: hidden;
-}
-.motion-spot-glow {
-  position: absolute;
-  left: 0;
-  top: 0;
-  width: 220px;
-  height: 220px;
-  border-radius: 50%;
-  pointer-events: none;
-  background: radial-gradient(circle, rgba(255, 255, 255, 0.065) 0%, transparent 70%);
-  transform: translate3d(-220px, -220px, 0);
-  will-change: transform;
-  z-index: 0;
-}
-.lvl-card > *,
-.cluster-card > *,
-.theme-card > * {
-  position: relative;
-  z-index: 1;
-}
-
-/* 3. Clean Static Gold Highlight on VIP Card (0 paint loop) */
+/* 2. Clean Static Gold Highlight on VIP Card (0 paint loop) */
 #prof-vip-card {
   border-color: rgba(252, 211, 77, 0.42);
   box-shadow: inset 0 1px 0 rgba(252, 211, 77, 0.16);
 }
 
-/* 4. Reduced Motion */
+/* 4. Subtle Christmas Theme ("Frost & Hearth": Lightweight GPU-Safe Edition) */
+:root[data-xmas="whisper"],
+:root[data-xmas="cozy"] {
+  --xmas-ice: #bae6fd;
+  --xmas-ice-bd: rgba(186, 230, 253, 0.22);
+  --xmas-gold: #f5c96a;
+  --xmas-pine: rgba(59, 107, 82, 0.11);
+}
+
+#app-root { position: relative; }
+
+/* Static soft frost/pine top-edge tint (0 continuous animation, 0 blur) */
+.xmas-aurora-wash {
+  position: fixed;
+  inset: 0 0 auto 0;
+  height: 112px;
+  pointer-events: none;
+  z-index: 4;
+  display: none;
+  background:
+    radial-gradient(62% 100% at 20% 0%, rgba(186, 230, 253, 0.08) 0%, transparent 72%),
+    radial-gradient(48% 92% at 78% 0%, var(--xmas-pine, rgba(59, 107, 82, 0.10)) 0%, transparent 70%);
+}
+html[data-xmas="whisper"] .xmas-aurora-wash,
+html[data-xmas="cozy"] .xmas-aurora-wash {
+  display: block;
+}
+
+/* Single twinkling star next to server name (opacity/transform only) */
+.xmas-twinkle-star {
+  color: var(--xmas-gold, #f5c96a);
+  flex-shrink: 0;
+  display: none;
+  opacity: 0.85;
+}
+html[data-xmas="whisper"] .xmas-twinkle-star,
+html[data-xmas="cozy"] .xmas-twinkle-star {
+  display: inline-block;
+  animation: xmasStarTwinkle 3.6s ease-in-out infinite;
+}
+@keyframes xmasStarTwinkle {
+  0%, 100% { transform: scale(0.8); opacity: 0.45; }
+  50%      { transform: scale(1.08); opacity: 0.98; }
+}
+
+/* Slim garland hanging cleanly beneath .chat-hdr-row (below All Chat & Search) */
+.xmas-garland-strip {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 22px;
+  background-image: url("./assets/winter/winter-long-garland.webp");
+  background-repeat: repeat-x;
+  background-position: top left;
+  background-size: 196px 22px;
+  pointer-events: none;
+  z-index: 6;
+  display: none;
+  opacity: 0.88;
+}
+html[data-xmas="whisper"] .xmas-garland-strip,
+html[data-xmas="cozy"] .xmas-garland-strip {
+  display: block;
+}
+
+/* Frosted gliding indicator tint */
+html[data-xmas="whisper"] .nav-tabs .motion-glide-bar,
+html[data-xmas="cozy"] .nav-tabs .motion-glide-bar {
+  background: var(--xmas-ice, #bae6fd);
+}
+
+/* Tiny low-poly desk ornaments floating cleanly above #voice-bar (no background strip) */
+.xmas-desk-shelf {
+  display: none;
+  align-items: flex-end;
+  justify-content: space-between;
+  padding: 0 14px;
+  height: 28px;
+  margin-top: -28px;
+  position: relative;
+  z-index: 3;
+  flex-shrink: 0;
+  pointer-events: none;
+  overflow: hidden;
+  background: transparent;
+  border: 0;
+}
+html[data-xmas="whisper"] .xmas-desk-shelf,
+html[data-xmas="cozy"] .xmas-desk-shelf {
+  display: flex;
+}
+html[data-xmas="whisper"] #channel-tree,
+html[data-xmas="cozy"] #channel-tree {
+  padding-bottom: 30px;
+}
+.xmas-desk-cluster {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+.xmas-desk-prop {
+  height: 26px;
+  width: auto;
+  object-fit: contain;
+  transform-origin: bottom center;
+}
+.xmas-desk-prop.sm { height: 21px; }
+.xmas-desk-prop.xmas-lantern {
+  animation: xmasLanternFlicker 3.2s ease-in-out infinite alternate;
+}
+.xmas-desk-prop.xmas-snowman {
+  animation: xmasSnowmanSway 4.2s ease-in-out infinite alternate;
+}
+@keyframes xmasLanternFlicker {
+  0%   { opacity: 0.78; }
+  100% { opacity: 1; }
+}
+@keyframes xmasSnowmanSway {
+  0%   { transform: rotate(-1.5deg); }
+  100% { transform: rotate(1.5deg); }
+}
+
+/* Top-edge frost/gold sweep on #voice-bar (GPU translate3d only) */
+.vf-bar { position: relative; overflow: hidden; }
+.xmas-vf-beam {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 44%;
+  height: 1.5px;
+  pointer-events: none;
+  display: none;
+  background: linear-gradient(90deg, transparent 0%, rgba(186, 230, 253, 0.8) 45%, rgba(245, 201, 106, 0.85) 75%, transparent 100%);
+  transform: translate3d(-120%, 0, 0);
+}
+html[data-xmas="cozy"] .xmas-vf-beam {
+  display: block;
+  animation: xmasBeamSweep 6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+@keyframes xmasBeamSweep {
+  0%   { transform: translate3d(-120%, 0, 0); opacity: 0; }
+  12%  { opacity: 1; }
+  88%  { opacity: 1; }
+  100% { transform: translate3d(260%, 0, 0); opacity: 0; }
+}
+
+/* Single lightweight overlay canvas for sparse snowfall + ClickSpark (Cozy mode only) */
+#xmas-fx-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 90;
+}
+
+html[data-motion-paused="1"] .xmas-twinkle-star,
+html[data-motion-paused="1"] .xmas-desk-prop,
+html[data-motion-paused="1"] .xmas-vf-beam {
+  animation-play-state: paused !important;
+}
+
+@media (max-width: 768px) {
+  .xmas-garland-strip { display: none !important; }
+  .xmas-desk-shelf { padding: 2px 16px 0; height: 28px; }
+}
+
+/* 5. Reduced Motion */
 html[data-motion="reduced"] .motion-glide-bar,
 html[data-motion="reduced"] .motion-glide-pill,
 html[data-motion="reduced"] .motion-glide-vbar,
-html[data-motion="reduced"] .motion-spot-glow {
+html[data-motion="reduced"] #xmas-fx-canvas,
+html[data-motion="reduced"] .xmas-vf-beam {
   display: none !important;
 }
 html[data-motion="reduced"] *,
